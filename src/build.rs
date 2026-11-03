@@ -7719,6 +7719,30 @@ fn run_benchmarks(benchmarks: &[BenchmarkExecutable], exec_args: &[String]) -> R
     Ok(())
 }
 
+/// Spawn an executable this run just wrote, retrying while the kernel
+/// reports it busy.
+///
+/// Linux refuses to execute a file that any process holds open for writing
+/// (`ETXTBSY`). corgi closes each binary it writes, but a child forked on
+/// another thread in the moment the file was open inherits the descriptor
+/// until it calls exec, so a test harness written alongside parallel work
+/// is now and then refused once ("Text file busy"). The window is a fork's
+/// length; a few short retries cover it.
+fn spawn_executable(command: &mut Command) -> io::Result<std::process::Child> {
+    const ETXTBSY: i32 = 26;
+    let mut delay = Duration::from_millis(1);
+    for _ in 0..12 {
+        match command.spawn() {
+            Err(error) if error.raw_os_error() == Some(ETXTBSY) => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
+    command.spawn()
+}
+
 fn run_opaque_tests(
     executables: &[BenchmarkExecutable],
     exec_args: &[String],
@@ -7730,9 +7754,8 @@ fn run_opaque_tests(
         command
             .current_dir(&executable.cwd)
             .envs(executable.binary_environment.iter().cloned());
-        let mut child = command
-            .args(exec_args)
-            .spawn()
+        command.args(exec_args);
+        let mut child = spawn_executable(&mut command)
             .with_context(|| format!("running test {}", executable.name))?;
         let (status, killed) = wait_for_test(&mut child, timeout)?;
         if killed {
@@ -7776,8 +7799,9 @@ fn list_tests(harness: &TestHarness, ignored: bool) -> Result<Vec<String>> {
     if ignored {
         command.arg("--ignored");
     }
-    let output = command
-        .output()
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = spawn_executable(&mut command)
+        .and_then(std::process::Child::wait_with_output)
         .with_context(|| format!("listing tests in {}", harness.name))?;
     if !output.status.success() {
         io::Write::write_all(&mut io::stderr(), &output.stdout).ok();
@@ -7828,8 +7852,7 @@ fn run_test_case(
     let (stderr_capture, stderr_file) = TestCaptureFile::create(capture_directory, "stderr")?;
     command.stdout(Stdio::from(stdout_file));
     command.stderr(Stdio::from(stderr_file));
-    let mut child = command
-        .spawn()
+    let mut child = spawn_executable(&mut command)
         .with_context(|| format!("running {} {name}", harness.name))?;
     let (status, killed) = wait_for_test(&mut child, timeout)?;
     Ok(TestOutcome {
