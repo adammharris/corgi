@@ -3990,6 +3990,44 @@ fn touch_git_database(cargo_home: &Path, package_root: &Path) {
     Store::touch_used(&cargo_home.join("git/db").join(repository));
 }
 
+/// How many compiles and build scripts run at once: `CORGI_JOBS`, else the
+/// machine's cargo `build.jobs` (`$CARGO_HOME/config.toml`), else every core.
+///
+/// The one machine setting corgi reads. Parallelism changes how fast a build
+/// goes and how much memory it takes, never what it produces, so it is no
+/// input to any action; and a machine that caps cargo's builds so several can
+/// run at once without swapping wants corgi's capped the same way.
+fn build_jobs() -> usize {
+    let cores = || {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+    };
+    if let Some(jobs) = std::env::var("CORGI_JOBS")
+        .ok()
+        .and_then(|jobs| jobs.trim().parse::<usize>().ok())
+        .filter(|&jobs| jobs > 0)
+    {
+        return jobs;
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")));
+    let configured = cargo_home.and_then(|home| {
+        ["config.toml", "config"].iter().find_map(|name| {
+            let text = fs::read_to_string(home.join(name)).ok()?;
+            let table: toml::Table = toml::from_str(&text).ok()?;
+            table.get("build")?.get("jobs")?.as_integer()
+        })
+    });
+    match configured {
+        Some(jobs) if jobs > 0 => jobs as usize,
+        // Cargo's negative jobs leave that many cores free.
+        Some(jobs) if jobs < 0 => cores().saturating_sub(jobs.unsigned_abs() as usize).max(1),
+        _ => cores(),
+    }
+}
+
 /// A build script's OUT_DIR inside its action's directory, at the depth
 /// cargo gives it (`target/<profile>/build/<pkg>-<hash>/out`). Build scripts
 /// count on it: Stylo writes its CSS property docs four levels up, into
@@ -6190,12 +6228,7 @@ fn build_inner(
         zig: zig_runtime,
         timings,
         incremental,
-        jobserver: jobserver::Client::new(
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(4),
-        )
-        .context("creating jobserver")?,
+        jobserver: jobserver::Client::new(build_jobs()).context("creating jobserver")?,
         idents,
         action_plans: Vec::new(),
         logical_pkg_ids,
