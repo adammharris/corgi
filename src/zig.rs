@@ -242,6 +242,26 @@ pub fn run_linker_invocation(arguments: &[std::ffi::OsString]) -> Result<()> {
                 "-target".to_string(),
                 target.clone(),
             ]);
+            // A declared library's headers, after the caller's own, as the
+            // bindgen arguments give them: a Debian package splits its
+            // headers between `usr/include` and the multiarch directory that
+            // Debian's compiler searches without being told
+            // (`usr/include/aarch64-linux-gnu/openssl/opensslconf.h`).
+            if let Ok(sysroot) =
+                std::fs::read_to_string(wrapper_directory.join(crate::pkg_config::SYSROOT_FILE))
+            {
+                let multiarch = crate::libraries::multiarch(&target);
+                for directory in [
+                    format!("usr/include/{multiarch}"),
+                    "usr/include".to_string(),
+                ] {
+                    let directory = Path::new(&sysroot).join(directory);
+                    if directory.is_dir() {
+                        args.push("-idirafter".to_string());
+                        args.push(directory.display().to_string());
+                    }
+                }
+            }
             let links = !arguments[argument_start..]
                 .iter()
                 .any(|argument| matches!(argument.to_str(), Some("-c" | "-S" | "-E")));
