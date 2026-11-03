@@ -55,7 +55,12 @@ pub fn host_runtime_paths(store: &Store, rustc: &Path) -> Result<(Vec<PathBuf>, 
     paths.insert(PathBuf::from(interpreter));
     // find_executable canonicalizes the selected path, but bare "sh" spawns
     // still need the name that PATH resolves inside the sandbox.
-    for directory in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+    // `/bin` too, whether or not it is on PATH: `#!/bin/sh` is where a script
+    // names its shell, and a pinned tool may be one.
+    let path_directories = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .chain([PathBuf::from("/bin")])
+        .collect::<Vec<_>>();
+    for directory in path_directories {
         let alias = directory.join("sh");
         if alias.is_absolute()
             && fs::canonicalize(&alias)

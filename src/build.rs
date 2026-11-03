@@ -2193,6 +2193,12 @@ struct ToolSpec {
     /// sha256 pin remains the tool's identity either way.
     #[serde(default)]
     auth: String,
+    /// The archive itself, when `url` names a file in the repository
+    /// (a path relative to corgi.toml, with no scheme) rather than a
+    /// download. The tool's identity stays `url` as written, so every
+    /// checkout of the repository shares the one tool.
+    #[serde(skip)]
+    local: Option<PathBuf>,
 }
 
 impl ToolSpec {
@@ -2501,6 +2507,25 @@ fn read_corgi_toml(dir: &Path) -> Result<Option<CorgiToml>> {
         toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
     for (name, t) in &mut parsed.tools {
         t.name.clone_from(name);
+        if !t.url.contains("://") {
+            let local = p.parent().unwrap_or(Path::new(".")).join(&t.url);
+            if !local.is_file() {
+                bail!(
+                    "tool `{}` in {}: `{}` is no file",
+                    t.name,
+                    p.display(),
+                    t.url
+                );
+            }
+            if t.sha256.is_empty() {
+                bail!(
+                    "tool `{}` in {}: a file in the repository is pinned by sha256 too",
+                    t.name,
+                    p.display()
+                );
+            }
+            t.local = Some(local);
+        }
         if t.bin.is_empty() == t.path.is_empty() {
             bail!(
                 "tool `{}` in {} needs exactly one of `bin` (executable) or `path` (file/dir)",
@@ -2917,7 +2942,22 @@ fn ensure_tool(store: &Store, t: &ToolSpec) -> Result<PathBuf> {
     let unpack = work.join("unpack");
     fs::create_dir_all(&unpack)?;
     let archive = work.join("archive");
-    download_pinned("tool", &t.name, &t.url, &t.auth, &t.sha256, &archive)?;
+    match &t.local {
+        Some(local) => {
+            fs::copy(local, &archive)
+                .with_context(|| format!("tool {}: copying {}", t.name, local.display()))?;
+            let actual = crate::store::sha256_file(&archive)?;
+            if actual != t.sha256 {
+                bail!(
+                    "sha256 mismatch for tool {}: manifest pins {}, {} is {actual}",
+                    t.name,
+                    t.sha256,
+                    t.url
+                );
+            }
+        }
+        None => download_pinned("tool", &t.name, &t.url, &t.auth, &t.sha256, &archive)?,
+    }
     let st = Command::new("tar")
         .arg("-xf")
         .arg(&archive)
@@ -3037,6 +3077,7 @@ fn pinned_macos_tool(
             packages: Vec::new(),
             targets: Vec::new(),
             auth: String::new(),
+            local: None,
         },
     )?;
     Ok(store
@@ -3164,6 +3205,7 @@ fn ensure_zig_executable(store: &Store, host: &str) -> Result<PathBuf> {
         packages: Vec::new(),
         targets: Vec::new(),
         auth: String::new(),
+        local: None,
     };
     ensure_tool(store, &spec)?;
     Ok(store
@@ -4079,7 +4121,10 @@ fn select_toolchain(
     // project asks the selected toolchain for its channel.
     let source = ToolchainSource::for_build()?;
     if source == ToolchainSource::Supplied || host_platform == HostPlatform::Linux {
-        if let Some(target) = target.filter(|target| *target != host) {
+        // An Apple target needs only its rust-std to be type-checked; the C
+        // its build scripts compile goes to whatever compiler corgi.toml pins
+        // for it, and linking it needs Apple's SDK, which is the Mac's.
+        if let Some(target) = target.filter(|target| *target != host && !is_apple_target(target)) {
             if crate::zig::target(target)?.is_none() {
                 bail!("toolchain does not support target {target} from host {host}; select a supported Zig target");
             }
@@ -5458,7 +5503,7 @@ fn build_inner(
     planning_environment.insert("CARGO_HOME".into(), OsString::from(&cargo_home));
     let plan_ptr = sha256_hex(
         format!(
-            "plan-ptr-v2\0{TOOL_VERSION}\0{plan_kind}\0{target_set}\0{channel}\0{rustc_version}\0{host_guess}\0{}\0{requested_profile}\0{}\0{}\0{}\0{planning_environment:?}",
+            "plan-ptr-v3\0{TOOL_VERSION}\0{plan_kind}\0{target_set}\0{channel}\0{rustc_version}\0{host_guess}\0{}\0{requested_profile}\0{}\0{}\0{}\0{planning_environment:?}",
             target.as_deref().unwrap_or(""),
             sha256_hex(&fs::read(&manifest)?),
             roots_id,
@@ -5522,7 +5567,17 @@ fn build_inner(
             // metadata for package details only (paths, links, metadata tables);
             // the actual per-unit resolution comes from cargo's unit-graph below
             let mut meta_cmd = cargo_command();
-            meta_cmd.args(["metadata", "--format-version", "1", "--locked"]);
+            // Every feature: metadata resolves the default ones otherwise,
+            // and leaves out a package only a non-default feature reaches,
+            // which the unit graph for that feature then names. Only package
+            // details are read from it, so more packages cost nothing.
+            meta_cmd.args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--locked",
+                "--all-features",
+            ]);
             meta_cmd.arg("--manifest-path").arg(&manifest);
             if build_std {
                 meta_cmd.env("RUSTC_BOOTSTRAP", "1");
