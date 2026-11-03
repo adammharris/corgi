@@ -100,6 +100,29 @@ pub fn host_runtime_paths(store: &Store, rustc: &Path) -> Result<(Vec<PathBuf>, 
             }
         }
     }
+    // glibc's companion libraries, beside libc, whether or not the three
+    // executables above load them: a pinned tool built against glibc (a
+    // python-build-standalone Python needs libutil and librt) runs on the
+    // host's glibc as rustc does, and these are unkeyed as glibc is, below.
+    let libc_directory = paths
+        .iter()
+        .find(|path| path.file_name().is_some_and(|name| name == "libc.so.6"))
+        .and_then(|path| path.parent())
+        .map(Path::to_path_buf);
+    if let Some(directory) = libc_directory {
+        for name in [
+            "libm.so.6",
+            "libdl.so.2",
+            "librt.so.1",
+            "libpthread.so.0",
+            "libutil.so.1",
+        ] {
+            let library = directory.join(name);
+            if library.exists() {
+                paths.insert(library);
+            }
+        }
+    }
     // The host supplies glibc and the compiler's ubiquitous zlib and GCC
     // unwind runtimes. Key other host dependencies, including the shell.
     let mut dependencies = BTreeMap::new();
