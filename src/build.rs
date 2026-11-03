@@ -3786,7 +3786,7 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
         if !p.is_dir() {
             continue;
         }
-        let ok = p.join(".ok");
+        let ok = p.join(OUT_DIR_SENTINEL);
         let verdict = if ok.exists() { stale(&ok) } else { stale(&p) };
         if verdict && retire_dir(store, &p) {
             dirs += 1;
@@ -3969,6 +3969,18 @@ fn touch_git_database(cargo_home: &Path, package_root: &Path) {
     };
     Store::touch_used(&cargo_home.join("git/db").join(repository));
 }
+
+/// A build script's OUT_DIR inside its action's directory, at the depth
+/// cargo gives it (`target/<profile>/build/<pkg>-<hash>/out`). Build scripts
+/// count on it: Stylo writes its CSS property docs four levels up, into
+/// cargo's `target/doc`. Here four levels up is still the action's directory,
+/// which the sandbox lets it write, and what lands there is dropped.
+const OUT_DIR_IN_PARENT: &str = "target/debug/build/script/out";
+
+/// Marks an action directory complete. Named for the layout, so that a
+/// directory an older corgi left with OUT_DIR at `out` is rebuilt rather than
+/// trusted.
+const OUT_DIR_SENTINEL: &str = ".ok-cargo-layout";
 
 /// Refresh a tool/toolchain dir's use marker (throttled like all touches).
 fn touch_tool_marker(dir: &Path) {
@@ -7327,7 +7339,11 @@ impl Ctx {
     /// The OUT_DIR actions see. Any OUT_DIR string they embed in artifacts is
     /// identical on every machine whose store is at the same path.
     fn out_dir(&self, key: &str) -> PathBuf {
-        self.store.root.join("outdirs").join(key).join("out")
+        self.store
+            .root
+            .join("outdirs")
+            .join(key)
+            .join(OUT_DIR_IN_PARENT)
     }
 
     /// Loose debug objects are exported with their binary, never into the
@@ -7393,7 +7409,7 @@ impl Ctx {
 
     fn materialize_out_dir(&self, key: &str, archive: &OutDirArchive) -> Result<()> {
         let parent = self.store.root.join("outdirs").join(key);
-        let sentinel = parent.join(".ok");
+        let sentinel = parent.join(OUT_DIR_SENTINEL);
         if sentinel.is_file() {
             Store::touch_used(&sentinel);
             return Ok(());
@@ -7414,7 +7430,7 @@ impl Ctx {
     /// local materialization was removed.
     fn restore_out_dir_locked(&self, key: &str, archive: &OutDirArchive) -> Result<()> {
         let parent = self.store.root.join("outdirs").join(key);
-        let sentinel = parent.join(".ok");
+        let sentinel = parent.join(OUT_DIR_SENTINEL);
         if sentinel.is_file() {
             Store::touch_used(&sentinel);
             return Ok(());
@@ -7424,13 +7440,13 @@ impl Ctx {
             fs::remove_dir_all(&parent).context("clearing incomplete cached OUT_DIR")?;
         }
         let staging = self.store.tmp_path("out-dir-restore");
-        let staging_out = staging.join("out");
+        let staging_out = staging.join(OUT_DIR_IN_PARENT);
         fs::create_dir_all(&staging_out)?;
         let restored = (|| -> Result<()> {
             let file = fs::File::open(self.store.cache_path(&archive.hash))
                 .context("opening cached OUT_DIR archive")?;
             crate::out_dir_archive::extract_out_dir(file, &staging_out)?;
-            fs::write(staging.join(".ok"), b"ok\n")?;
+            fs::write(staging.join(OUT_DIR_SENTINEL), b"ok\n")?;
             fs::rename(&staging, &parent)
                 .with_context(|| format!("installing cached OUT_DIR {}", parent.display()))?;
             Ok(())
@@ -11251,7 +11267,7 @@ fn run_build_script(
         // No sentinel (the cache probe above would have hit): crash leftover.
         fs::remove_dir_all(&final_parent).context("clearing partial OUT_DIR")?;
     }
-    let stage_out = final_parent.join("out");
+    let stage_out = final_parent.join(OUT_DIR_IN_PARENT);
     fs::create_dir_all(&stage_out)?;
     let stage_out_dir = ctx.out_dir(&key);
     let script_path = ctx
@@ -11387,7 +11403,11 @@ fn run_build_script(
     // Commit order: archive, sentinel (local OUT_DIR complete), then action
     // record (saved by run_unit). A crash before the record leaves only reclaimable CAS/local
     // state; a missing local directory after commit is restored from tar.
-    ctx.store.write_atomic(&final_parent.join(".ok"), b"ok\n")?;
+    // What the script wrote beside OUT_DIR (see OUT_DIR_IN_PARENT) is not
+    // its output, and is not kept.
+    fs::remove_dir_all(final_parent.join("target").join("doc")).ok();
+    ctx.store
+        .write_atomic(&final_parent.join(OUT_DIR_SENTINEL), b"ok\n")?;
     unfinished.0.clear();
     Ok(UnitResult {
         action,
