@@ -4009,8 +4009,12 @@ fn select_toolchain(
     // project asks the selected toolchain for its channel.
     let source = ToolchainSource::for_build()?;
     if source == ToolchainSource::Managed && host_platform == HostPlatform::Linux {
-        if let Some(target) = target.filter(|target| *target != host) {
-            bail!("managed Linux toolchains currently support native builds only (requested {target}, host {host})");
+        // A wasm target needs only its rust-std, which a cross build installs
+        // on any host, and rustc's own rust-lld: no C toolchain or sysroot.
+        if let Some(target) =
+            target.filter(|target| *target != host && !target.starts_with("wasm32-"))
+        {
+            bail!("managed Linux toolchains currently support native and wasm32 builds only (requested {target}, host {host})");
         }
     }
     let channel = read_toolchain_pin(dir)?;
@@ -5129,6 +5133,10 @@ fn build_inner(
         .transpose()?;
     let zig_target = requested_target
         .as_deref()
+        // On Linux the one Zig runtime also links the host's build scripts
+        // and proc macros, so a wasm target keeps the host's: rustc links
+        // wasm itself, with rust-lld, as it does for the WASI targets.
+        .filter(|target| !(host_guess.contains("-linux-") && target.starts_with("wasm32-")))
         .map(|target| {
             crate::zig::target_requires_zig(&host_guess, target)
                 .map(|required| required.then(|| target.to_string()))
