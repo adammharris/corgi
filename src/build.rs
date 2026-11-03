@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// Cache compatibility version, including the Corgi executable copied into tool wrappers.
 /// Bump when build or wrapper behavior changes invalidate cached outputs; executable
 /// bytes and installation paths deliberately do not participate in cache identity.
-const TOOL_VERSION: &str = "corgi/0.31";
+const TOOL_VERSION: &str = "corgi/0.32";
 static NEXT_PIN_WRITE: AtomicU64 = AtomicU64::new(0);
 
 macro_rules! status {
