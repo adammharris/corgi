@@ -2247,6 +2247,11 @@ struct CorgiToml {
     /// be covered too and crate manifests stay untouched.
     #[serde(default, rename = "extra-inputs")]
     extra_inputs: ExtraInputDeclarations,
+    /// The glibc a Linux glibc target links against when its triple names
+    /// none (`2.38`), in place of Zig's default. A declared library built
+    /// against a newer glibc than the default cannot link without it.
+    #[serde(default)]
+    glibc: Option<String>,
 }
 
 impl CorgiToml {
@@ -3179,7 +3184,12 @@ fn ensure_zig(
     host: &str,
     target: &str,
     libraries: &std::collections::BTreeMap<String, crate::libraries::LibrarySpec>,
+    glibc: Option<&str>,
 ) -> Result<ZigRuntime> {
+    let target = &match glibc {
+        Some(version) if target.ends_with("-linux-gnu") => format!("{target}.{version}"),
+        _ => target.to_string(),
+    };
     let sysroot = crate::libraries::ensure_sysroot(
         store,
         libraries.values(),
@@ -4921,7 +4931,13 @@ pub fn fetch(store: Store, dir: &Path) -> Result<()> {
     let corgi_toml = read_corgi_toml(&dir)?.unwrap_or_default();
     if (toolchain.source, host_platform) == (ToolchainSource::Managed, HostPlatform::Linux) {
         setup_llvm_tools(&store, &host)?;
-        ensure_zig(&store, &host, &host, &corgi_toml.libraries)?;
+        ensure_zig(
+            &store,
+            &host,
+            &host,
+            &corgi_toml.libraries,
+            corgi_toml.glibc.as_deref(),
+        )?;
     }
     // A build only provisions the tools its graph activates. Without a plan,
     // fetch takes every tool that could be active on this host.
@@ -5856,7 +5872,15 @@ fn build_inner(
             (host_platform == HostPlatform::Linux && toolchain_source == ToolchainSource::Managed)
                 .then_some(host_guess.as_str())
         })
-        .map(|target| ensure_zig(&store, &host_guess, target, &corgi_toml.libraries))
+        .map(|target| {
+            ensure_zig(
+                &store,
+                &host_guess,
+                target,
+                &corgi_toml.libraries,
+                corgi_toml.glibc.as_deref(),
+            )
+        })
         .transpose()?;
     let toolchain = match native_toolchain {
         Some(native) => ResolvedToolchain::Supplied(native),
