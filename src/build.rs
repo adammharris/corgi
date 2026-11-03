@@ -2611,6 +2611,10 @@ struct LintFlags {
     with_clippy: Vec<String>,
 }
 
+/// The `lint` of a `check-cfg` spec's entry, whose `level` is the spec: a
+/// name no lint has.
+const CHECK_CFG: &str = "--check-cfg";
+
 /// One resolved entry: (priority, tool, lint, level). Sorted by
 /// (priority, tool, lint) — cargo's documented flag ordering.
 type LintEntry = (i64, String, String, String);
@@ -2626,8 +2630,28 @@ fn lint_entries_from_table(table: &toml::Table) -> Result<Vec<LintEntry>> {
             let (level, priority) = match value {
                 toml::Value::String(level) => (level.clone(), 0),
                 toml::Value::Table(cfg) => {
-                    if cfg.contains_key("check-cfg") {
-                        bail!("[lints] `{tool}::{lint}`: check-cfg configuration is not supported yet");
+                    if let Some(specs) = cfg.get("check-cfg") {
+                        // Cargo reads it on `rust::unexpected_cfgs` alone,
+                        // and passes each spec as `--check-cfg`.
+                        if tool != "rust" || lint != "unexpected_cfgs" {
+                            bail!("[lints] `{tool}::{lint}`: check-cfg is only read on rust::unexpected_cfgs");
+                        }
+                        let specs = specs.as_array().with_context(|| {
+                            format!("[lints] `{tool}::{lint}`: check-cfg must be an array")
+                        })?;
+                        for spec in specs {
+                            let spec = spec.as_str().with_context(|| {
+                                format!(
+                                    "[lints] `{tool}::{lint}`: check-cfg entries must be strings"
+                                )
+                            })?;
+                            entries.push((
+                                i64::MIN,
+                                tool.clone(),
+                                CHECK_CFG.to_string(),
+                                spec.to_string(),
+                            ));
+                        }
                     }
                     let level = cfg
                         .get("level")
@@ -2654,6 +2678,12 @@ fn lint_entries_to_flags(entries: &[LintEntry]) -> Result<LintFlags> {
     for (_, tool, lint, level) in &sorted {
         if tool == "rustdoc" {
             continue; // rustdoc lints apply to rustdoc runs only
+        }
+        if lint == CHECK_CFG {
+            let flags = [CHECK_CFG.to_string(), level.clone()];
+            out.rustc_only.extend(flags.iter().cloned());
+            out.with_clippy.extend(flags);
+            continue;
         }
         let name = if tool == "rust" {
             lint.clone()
@@ -3520,6 +3550,31 @@ const READ_SET_MANIFEST_TTL: std::time::Duration = std::time::Duration::from_sec
 
 #[cfg(test)]
 mod retention_tests {
+    #[test]
+    fn check_cfg_reaches_rustc_as_cargo_passes_it() {
+        let table: toml::Table = toml::from_str(
+            "[rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(b)', 'cfg(a)'] }",
+        )
+        .unwrap();
+        let flags =
+            super::lint_entries_to_flags(&super::lint_entries_from_table(&table).unwrap()).unwrap();
+        assert_eq!(
+            flags.rustc_only,
+            [
+                "--check-cfg",
+                "cfg(a)",
+                "--check-cfg",
+                "cfg(b)",
+                "-Wunexpected_cfgs"
+            ]
+        );
+        assert_eq!(flags.with_clippy, flags.rustc_only);
+        let elsewhere: toml::Table =
+            toml::from_str("[rust]\ndead_code = { level = \"warn\", check-cfg = ['cfg(a)'] }")
+                .unwrap();
+        assert!(super::lint_entries_from_table(&elsewhere).is_err());
+    }
+
     use super::*;
     use crate::store::RetentionClass;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};

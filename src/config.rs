@@ -19,6 +19,10 @@ pub struct CargoConfig {
     pub env: Vec<(String, String)>,
     /// Standard-library crates requested through `[unstable].build-std`.
     pub build_std: Vec<String>,
+    /// `target.<spec>` keys corgi cannot honor (`linker`), spec as written.
+    /// They refuse a build for a target they apply to, and nothing else:
+    /// a Mac linker in a shared config must not stop a Linux build.
+    target_unsupported: Vec<(String, String)>,
 }
 
 impl CargoConfig {
@@ -46,6 +50,7 @@ impl CargoConfig {
         }
         self.env.sort();
         self.build_std.extend(overlay.build_std);
+        self.target_unsupported.extend(overlay.target_unsupported);
     }
 
     /// Rustflags for a compilation target triple, with cargo's precedence:
@@ -55,6 +60,16 @@ impl CargoConfig {
     /// corgi pins one: literal triple entries first, then cfg entries in
     /// lexicographic spec order.
     pub fn rustflags_for(&self, triple: &str) -> Result<Vec<String>> {
+        for (spec, key) in &self.target_unsupported {
+            let applies = if spec.starts_with("cfg(") {
+                eval_cfg(&parse_cfg(spec)?, &TripleInfo::of(triple)?)?
+            } else {
+                spec == triple
+            };
+            if applies {
+                bail!("unsupported .cargo/config key target.{spec}.{key} applies to {triple}");
+            }
+        }
         let mut flags = Vec::new();
         let mut any_match = false;
         for (spec, entry) in &self.target_rustflags {
@@ -103,6 +118,7 @@ pub fn discover(start: &Path) -> Result<(CargoConfig, Option<std::path::PathBuf>
             target_rustflags: Vec::new(),
             env: Vec::new(),
             build_std: Vec::new(),
+            target_unsupported: Vec::new(),
         },
         None,
     ))
@@ -115,6 +131,7 @@ fn parse(text: &str) -> Result<CargoConfig> {
     let mut target_rustflags = Vec::new();
     let mut env = Vec::new();
     let mut build_std = Vec::new();
+    let mut target_unsupported = Vec::new();
     for (section, value) in table {
         match section.as_str() {
             "build" => {
@@ -149,6 +166,9 @@ fn parse(text: &str) -> Result<CargoConfig> {
                                 flag_list(v).with_context(|| format!("target.{spec}.rustflags"))?,
                             )),
                             "rustdocflags" => {}
+                            // Changes how a target links, which corgi owns:
+                            // refused when that target is built, not here.
+                            "linker" => target_unsupported.push((spec.clone(), key.clone())),
                             other => bail!("unsupported .cargo/config key target.{spec}.{other}"),
                         }
                     }
@@ -157,8 +177,20 @@ fn parse(text: &str) -> Result<CargoConfig> {
             "env" => {
                 let entries = value.as_table().context("[env] is not a table")?;
                 for (name, v) in entries {
-                    let val = v.as_str().with_context(|| {
-                        format!("env.{name}: only plain string values are supported")
+                    // `force` overrides the ambient environment, and corgi
+                    // passes none: forced and plain are the same value here.
+                    // `relative` changes the value, so it stays refused.
+                    let val = match v {
+                        toml::Value::Table(t)
+                            if t.keys().all(|k| k == "value" || k == "force")
+                                && t.get("force").is_none_or(toml::Value::is_bool) =>
+                        {
+                            t.get("value").and_then(toml::Value::as_str)
+                        }
+                        other => other.as_str(),
+                    }
+                    .with_context(|| {
+                        format!("env.{name}: only string values (with an optional `force`) are supported")
                     })?;
                     let managed = matches!(
                         name.as_str(),
@@ -204,6 +236,7 @@ fn parse(text: &str) -> Result<CargoConfig> {
         target_rustflags,
         env,
         build_std,
+        target_unsupported,
     })
 }
 
@@ -659,14 +692,23 @@ mod tests {
         // than silently diverge from cargo.
         for bad in [
             "[build]\nrustc = \"my-rustc\"",
-            "[target.aarch64-apple-darwin]\nlinker = \"lld\"",
             "[profile.dev]\nopt-level = 3",
-            "[env]\nFOO = { value = \"x\", force = true }",
+            "[env]\nFOO = { value = \"x\", relative = true }",
             "[env]\nCARGO_TERM_COLOR = \"always\"",
             "[target.'cfg(feature = \"x\")']\nrustflags = [\"--cfg\", \"y\"]",
         ] {
             assert!(parse(bad).is_err(), "expected hard error for: {bad}");
         }
+        // A linker refuses only the target it applies to.
+        let config = parse("[target.aarch64-apple-darwin]\nlinker = \"lld\"").unwrap();
+        assert!(config.rustflags_for("aarch64-apple-darwin").is_err());
+        assert!(config.rustflags_for("aarch64-unknown-linux-gnu").is_ok());
+        let config = parse("[target.'cfg(target_os = \"macos\")']\nlinker = \"lld\"").unwrap();
+        assert!(config.rustflags_for("aarch64-apple-darwin").is_err());
+        assert!(config.rustflags_for("x86_64-unknown-linux-gnu").is_ok());
+        // A forced value is the value: corgi's environment is its own.
+        let config = parse("[env]\nFOO = { value = \"x\", force = true }").unwrap();
+        assert_eq!(config.env, [("FOO".to_string(), "x".to_string())]);
         // Aliases and network settings never change a build: ignored.
         parse("[alias]\nxtask = \"run --package xtask --\"\n[net]\ngit-fetch-with-cli = true")
             .unwrap();
