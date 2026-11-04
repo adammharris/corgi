@@ -541,6 +541,8 @@ pub struct Ctx {
     /// Build standard-library units from this toolchain's pinned rust-src.
     build_std: bool,
     zig: Option<ZigRuntime>,
+    /// The requested target's toolchain, when corgi.toml has a probe for it.
+    target_probe: Option<crate::target_probe::TargetProbe>,
     /// Emit a per-unit timing report (target/corgi-timings/).
     timings: bool,
     /// Effective per-unit incremental mode, shared by identity planning and execution.
@@ -2223,6 +2225,13 @@ struct EnvProbe {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetDef {
+    /// The script, relative to corgi.toml.
+    probe: String,
+}
+
+#[derive(serde::Deserialize)]
 struct RootDef {
     packages: Vec<String>,
 }
@@ -2258,6 +2267,10 @@ struct CorgiToml {
     /// against a newer glibc than the default cannot link without it.
     #[serde(default)]
     glibc: Option<String>,
+    /// Targets whose toolchain a script of the project's reports; see
+    /// [`crate::target_probe`].
+    #[serde(default)]
+    targets: std::collections::BTreeMap<String, TargetDef>,
 }
 
 impl CorgiToml {
@@ -5367,6 +5380,21 @@ fn build_inner(
     // version string so it reaches every action key.
     let rust_src = Path::new(&sysroot).join("lib/rustlib/src/rust").exists();
     let mut rustc_version = format!("{rustc_version}rust-src: {rust_src}\n");
+    // Folded in as rust-src is, to reach every action key: the identity is
+    // all that stands for the probed toolchain's bytes.
+    let target_probe = match target
+        .as_deref()
+        .and_then(|target| Some((target, corgi_toml.targets.get(target)?)))
+    {
+        Some((target, definition)) => {
+            let corgi_toml_path = find_corgi_toml(&dir).context("corgi.toml")?;
+            let root = corgi_toml_path.parent().context("corgi.toml's directory")?;
+            let probe = crate::target_probe::TargetProbe::run(root, &definition.probe, target)?;
+            rustc_version.push_str(&format!("target-probe: {}\n", probe.identity));
+            Some(probe)
+        }
+        None => None,
+    };
     if let Some(native) = &native_toolchain {
         rustc_version.push_str(&format!("native-toolchain: {}\n", native.identity));
     }
@@ -5416,6 +5444,9 @@ fn build_inner(
         } else {
             String::new()
         };
+    if let Some(probe) = &target_probe {
+        runtime_paths.extend(probe.grants.iter().cloned());
+    }
     let sandbox = match host_platform {
         HostPlatform::Linux => Sandbox::Linux(setup_linux_sandbox(&store, runtime_paths)?),
         HostPlatform::Darwin => Sandbox::Darwin(setup_macos_sandbox(
@@ -6281,6 +6312,7 @@ fn build_inner(
         target,
         build_std,
         zig: zig_runtime,
+        target_probe,
         timings,
         incremental,
         jobserver: jobserver::Client::new(build_jobs()).context("creating jobserver")?,
@@ -10857,6 +10889,15 @@ fn compile(
                 .arg(format!("linker={}", runtime.cc.display()));
         }
     }
+    // After the host's: the last -Clinker is the one rustc takes.
+    if let Some(linker) = ctx
+        .target_probe
+        .as_ref()
+        .and_then(|probe| probe.linker.as_ref())
+        .filter(|_| !ctx.units[uidx].host)
+    {
+        cmd.arg("-C").arg(format!("linker={}", linker.display()));
+    }
     for f in pflags {
         cmd.arg(f);
     }
@@ -11264,6 +11305,11 @@ fn build_script_environment<'a>(
         .collect::<Vec<_>>();
     for tool in &visible_tools {
         env.push((tool.env.clone(), tool.value.clone()));
+    }
+    if !unit.host {
+        if let Some(probe) = &ctx.target_probe {
+            env.extend(probe.env.iter().cloned());
+        }
     }
     for (name, value, packages, profiles) in &ctx.env_probes {
         if packages.iter().any(|package| package == &pkg.name)
