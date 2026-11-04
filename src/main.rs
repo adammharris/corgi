@@ -15,6 +15,7 @@ mod report;
 mod sandbox;
 mod self_update;
 mod store;
+mod target_probe;
 mod zig;
 
 use anyhow::Result;
