@@ -4139,7 +4139,9 @@ fn select_toolchain(
         // its build scripts compile goes to whatever compiler corgi.toml pins
         // for it, and linking it needs Apple's SDK, which is the Mac's.
         if let Some(target) = target.filter(|target| *target != host && !is_apple_target(target)) {
-            if crate::zig::target(target)?.is_none() {
+            // A wasm target Zig does not know (WASI) needs only its rust-std
+            // and rustc's own rust-lld: no C toolchain or sysroot.
+            if crate::zig::target(target)?.is_none() && !target.starts_with("wasm32-") {
                 bail!("toolchain does not support target {target} from host {host}; select a supported Zig target");
             }
         }
