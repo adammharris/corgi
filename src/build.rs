@@ -3242,6 +3242,7 @@ fn ensure_zig(
     glibc: Option<&str>,
 ) -> Result<ZigRuntime> {
     let target = &match glibc {
+        // A triple that names its glibc (`…-linux-gnu.2.38`) keeps it.
         Some(version) if target.ends_with("-linux-gnu") => format!("{target}.{version}"),
         _ => target.to_string(),
     };
@@ -6042,8 +6043,13 @@ fn build_inner(
             HostPlatform::Linux => {
                 // Build scripts and proc macros always need host executables,
                 // even when the target has the same triple but a different ABI.
-                let mut runtime =
-                    ensure_zig(&store, &host_guess, &host_guess, &corgi_toml.libraries)?;
+                let mut runtime = ensure_zig(
+                    &store,
+                    &host_guess,
+                    &host_guess,
+                    &corgi_toml.libraries,
+                    corgi_toml.glibc.as_deref(),
+                )?;
                 let uses_libclang = units
                     .iter()
                     .any(|unit| meta.packages[unit.pkg].name == "clang-sys");
