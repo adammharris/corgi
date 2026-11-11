@@ -15,6 +15,7 @@ mod report;
 mod sandbox;
 mod self_update;
 mod store;
+mod supersede;
 mod target_probe;
 mod zig;
 

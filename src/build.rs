@@ -565,6 +565,9 @@ pub struct Ctx {
     /// manifest contents. Registry and Git dependencies retain Cargo's ID.
     logical_pkg_ids: Vec<String>,
     report_unit_keys: Vec<String>,
+    /// Workspace units whose action key this run has recorded as their
+    /// slot's newest head (supersede.rs), so it is written once per run.
+    slots_recorded: Mutex<HashSet<usize>>,
     /// Under check: true for units that emit metadata only.
     check_mode: Vec<bool>,
     /// Per-unit resolved rustc profile flags, shared by compiler identities,
@@ -3728,6 +3731,7 @@ pub fn clean(store: &Store, all: bool, older_than: Option<std::time::Duration>) 
 
 /// Auto-trim after builds, at most once per day (Go's trim.txt scheme).
 fn maybe_auto_clean(store: &Store) {
+    crate::supersede::maybe_sweep(store);
     let marker = store.root.join("cache").join("trim.txt");
     if let Ok(md) = fs::metadata(&marker) {
         if let Ok(age) = md
@@ -3791,9 +3795,27 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
             .map(|m| m < incremental_cutoff)
             .unwrap_or(false)
     };
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-    let mut bytes = 0u64;
+    // Superseded workspace artifacts first, so the age pass below sees what
+    // is left. An explicit age shorter than the grace period overrides it.
+    let grace = older_than.map_or(crate::supersede::GRACE, |age| {
+        age.min(crate::supersede::GRACE)
+    });
+    let (mut files, mut dirs, mut bytes) = crate::supersede::sweep(store, grace)?;
+    // slots/: a slot with no build for a full TTL has nothing left to retire
+    // that age-based trimming will not reach; lock files go after it.
+    for p in read_dir_paths(&store.root.join("slots"))? {
+        if p.extension().is_some_and(|e| e == "json") && stale(&p) && fs::remove_file(&p).is_ok() {
+            files += 1;
+        }
+    }
+    for p in read_dir_paths(&store.root.join("slots"))? {
+        if p.extension().is_some_and(|e| e == "lock")
+            && !p.with_extension("json").exists()
+            && fs::remove_file(&p).is_ok()
+        {
+            files += 1;
+        }
+    }
     // cache/<xx>/* : blobs and action records, each by its own mtime
     for shard in read_dir_paths(&store.root.join("cache"))? {
         if !shard.is_dir() {
@@ -6328,6 +6350,7 @@ fn build_inner(
         action_plans: Vec::new(),
         logical_pkg_ids,
         report_unit_keys,
+        slots_recorded: Mutex::new(HashSet::new()),
         check_mode,
         profile_flags,
         lints,
@@ -7629,11 +7652,58 @@ impl Ctx {
             crate::store::RetentionClass::Dependency
         };
         Store::touch_classified(&self.store.action_path(key), class);
+        if class == crate::store::RetentionClass::Workspace {
+            self.record_slot(index, key);
+        }
         for output in &result.outputs {
             Store::touch_classified(&self.store.cache_path(&output.hash), class);
         }
         if let Some(archive) = &result.out_dir {
             Store::touch_classified(&self.store.cache_path(&archive.hash), class);
+        }
+    }
+
+    /// Make `key` the newest head of this unit's slot in this checkout, so
+    /// the outputs of keys it supersedes can be retired early.
+    fn record_slot(&self, index: usize, key: &str) {
+        if !self.slots_recorded.lock().unwrap().insert(index) {
+            return;
+        }
+        let unit = &self.units[index];
+        let platform = if unit.host {
+            self.host.as_str()
+        } else {
+            self.target.as_deref().unwrap_or(self.host.as_str())
+        };
+        let kind = format!("{:?}", unit.kind);
+        let checked = if is_checked(self, index) {
+            "check"
+        } else {
+            "full"
+        };
+        let clippy = if self.clippy { "clippy" } else { "" };
+        let id = crate::supersede::slot_id(
+            &self.workspace_root,
+            &[
+                &self.idents[index],
+                &self.report_unit_keys[index],
+                &kind,
+                checked,
+                clippy,
+                platform,
+                &self.profile_name,
+            ],
+        );
+        if let Err(error) = crate::supersede::record(
+            &self.store,
+            &id,
+            &self.workspace_root,
+            &self.report_unit_keys[index],
+            key,
+        ) {
+            if self.verbose {
+                eprintln!("corgi warning: recording slot head failed: {error:#}");
+            }
         }
     }
 
