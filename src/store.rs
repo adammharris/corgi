@@ -13,6 +13,8 @@ pub(crate) const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs
 /// Advisory GC metadata carried by mtime, never by the content hash.
 /// Even whole seconds mean workspace retention, odd seconds mean dependency
 /// retention. Pre-existing timestamps intentionally receive an arbitrary class.
+/// A class is always stamped in whole seconds, so a timestamp with a
+/// fraction is a fresh write that has no class yet (see `stamped_class`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetentionClass {
     Workspace,
@@ -35,6 +37,16 @@ impl RetentionClass {
         // Subsecond/one-second rounding is immaterial to day-scale retention.
         std::time::UNIX_EPOCH.checked_add(std::time::Duration::new((seconds & !1) | parity, 0))
     }
+}
+
+/// The class a timestamp was stamped with, or None for one with a fraction
+/// of a second: an ordinary write, never classified.
+fn stamped_class(modified: std::time::SystemTime) -> Option<RetentionClass> {
+    let since_epoch = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    if since_epoch.subsec_nanos() != 0 {
+        return None;
+    }
+    RetentionClass::from_modified(modified)
 }
 
 #[cfg(test)]
@@ -62,6 +74,33 @@ mod retention_tests {
             RetentionClass::from_modified(UNIX_EPOCH),
             Some(RetentionClass::Workspace)
         );
+    }
+
+    #[test]
+    fn a_fresh_write_takes_the_requested_class_whatever_its_second() {
+        let path = std::env::temp_dir().join(format!(
+            "corgi-retention-fresh-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, b"workspace output").unwrap();
+        let class =
+            || RetentionClass::from_modified(fs::metadata(&path).unwrap().modified().unwrap());
+        // A write in an odd second, as a just-inserted blob often is: not a
+        // dependency stamp, so the workspace class still applies.
+        let odd = UNIX_EPOCH + Duration::new(1_800_000_001, 250_000_000);
+        for (requested, start) in [
+            (RetentionClass::Workspace, odd),
+            (RetentionClass::Dependency, odd - Duration::from_secs(1)),
+        ] {
+            fs::File::open(&path).unwrap().set_modified(start).unwrap();
+            Store::touch_classified(&path, requested);
+            assert_eq!(class(), Some(requested));
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -386,7 +425,7 @@ impl Store {
 
     fn touch_retention(path: &Path, requested: Option<RetentionClass>) {
         let Ok(md) = fs::metadata(path) else { return };
-        let existing = md.modified().ok().and_then(RetentionClass::from_modified);
+        let existing = md.modified().ok().and_then(stamped_class);
         // Promotion is sticky. Concurrent touches can still lose a promotion:
         // this is advisory cache policy, not a synchronized ownership record.
         let class = match (existing, requested) {
