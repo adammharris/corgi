@@ -2685,7 +2685,11 @@ fn clean_custom_age_uses_one_cutoff_except_for_orphaned_staging() {
                 let path = store.join(namespace).join(name);
                 let marker = if matches!(namespace, "incr" | "outdirs" | "tmp") {
                     fs::create_dir_all(&path).unwrap();
-                    let marker = path.join(".ok");
+                    let marker = path.join(if namespace == "outdirs" {
+                        ".ok-cargo-layout"
+                    } else {
+                        ".ok"
+                    });
                     fs::write(&marker, b"cached").unwrap();
                     marker
                 } else {
@@ -4821,7 +4825,7 @@ fn build_script_archives_restore_only_for_executing_consumers() {
         store
             .join("outdirs")
             .join(&build_script_key)
-            .join("out/generated.rs")
+            .join("target/debug/build/script/out/generated.rs")
             .is_file(),
         "cached build-script action did not restore generated source"
     );

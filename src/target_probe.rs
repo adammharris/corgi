@@ -97,13 +97,19 @@ mod tests {
 
     #[test]
     fn reads_what_the_script_says() {
-        let probe = TargetProbe::parse(
-            "identity sdk 26\nidentity swift 6\ngrant /usr\nlinker /bin/sh\nenv A=b=c\n",
-        )
+        // Paths that exist on any host, Nix's build sandbox included (which
+        // has no `/usr`): this test's own executable and its directory.
+        let linker = std::env::current_exe().unwrap();
+        let grant = linker.parent().unwrap().to_path_buf();
+        let probe = TargetProbe::parse(&format!(
+            "identity sdk 26\nidentity swift 6\ngrant {}\nlinker {}\nenv A=b=c\n",
+            grant.display(),
+            linker.display(),
+        ))
         .unwrap();
         assert_eq!(probe.identity, "sdk 26\nswift 6\n");
-        assert_eq!(probe.grants, [PathBuf::from("/usr")]);
-        assert_eq!(probe.linker, Some(PathBuf::from("/bin/sh")));
+        assert_eq!(probe.grants, [grant]);
+        assert_eq!(probe.linker, Some(linker));
         assert_eq!(probe.env, [("A".to_string(), "b=c".to_string())]);
     }
 
