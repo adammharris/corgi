@@ -145,6 +145,16 @@ fn real_main() -> Result<()> {
     } else {
         store::default_root()?
     };
+    // TODO: remove this notice (and `store::legacy_linux_root`) in a future
+    // release, once Linux users have moved off ~/.local/share/corgi (added
+    // after 0.1.104).
+    if let Some(legacy) = store::legacy_linux_root() {
+        eprintln!(
+            "note: corgi now keeps its store in {}; the old store at {} is no longer used and can be deleted",
+            store_root.display(),
+            legacy.display()
+        );
+    }
 
     match command {
         cli::Command::Audit(args) => audit::audit(
@@ -182,6 +192,11 @@ fn real_main() -> Result<()> {
                         "--all-features is not supported. Use corgi roots and explicitly test the feature combinations you care about."
                     );
                 }
+                anyhow::ensure!(
+                    args.message_format == cli::MessageFormat::Human
+                        || matches!(mode, build::Mode::Build),
+                    "--message-format=json is supported by `corgi build` only"
+                );
                 build::build(
                     store,
                     &dir,
@@ -202,6 +217,8 @@ fn real_main() -> Result<()> {
                         clippy_args,
                         timings: args.timings,
                         no_incremental: args.no_incremental,
+                        locked: args.locked,
+                        json: args.message_format == cli::MessageFormat::Json,
                         no_run,
                         force_tests,
                         test_timeout,

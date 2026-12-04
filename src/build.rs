@@ -6,7 +6,7 @@ use crate::sandbox::linux::{host_runtime_paths, setup_linux_sandbox};
 use crate::sandbox::macos::{check_macos_sandbox, setup_macos_sandbox};
 use crate::sandbox::Sandbox;
 use crate::store::{sha256_hex, Store, CACHE_TTL};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use path_slash::PathExt as _;
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,7 @@ fn terminal_color_policy() {
     assert!(!color_enabled(Some("never"), true, Some("xterm-256color")));
 }
 
+mod cargo_messages;
 mod compiler_race;
 mod downloads;
 mod remote_cache;
@@ -332,6 +333,8 @@ fn binary_export_path(ctx: &Ctx, index: usize, output_name: &str) -> PathBuf {
             }
             directory.push(if output_name.ends_with(".exe") {
                 format!("{}.exe", unit.target.name)
+            } else if output_name.ends_with(".wasm") {
+                format!("{}.wasm", unit.target.name)
             } else {
                 unit.target.name.clone()
             });
@@ -548,10 +551,12 @@ pub struct Ctx {
     /// Effective per-unit incremental mode, shared by identity planning and execution.
     incremental: Vec<bool>,
     /// GNU-make jobserver: caps machine-wide compiler parallelism at
-    /// ~NCPU. rustc gates its LLVM codegen threads on it natively, and
+    /// `jobs`. rustc gates its LLVM codegen threads on it natively, and
     /// build scripts inherit it (cc/cmake/make all cooperate) — without
     /// it, N concurrent rustcs each assume they own every core.
     jobserver: jobserver::Client,
+    /// Token count of `jobserver`; see `config::jobs`.
+    jobs: usize,
     /// Per-unit identity (16 hex chars): pkg, crate, kind, platform,
     /// effective profile flags, features, dep identities — source-free, so
     /// -Cmetadata (symbol hashes) and -Cextra-filename are stable across
@@ -2971,15 +2976,8 @@ fn ensure_tool(store: &Store, t: &ToolSpec) -> Result<PathBuf> {
         }
         None => download_pinned("tool", &t.name, &t.url, &t.auth, &t.sha256, &archive)?,
     }
-    let st = Command::new("tar")
-        .arg("-xf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&unpack)
-        .status()?;
-    if !st.success() {
-        bail!("unpack failed for tool {}", t.name);
-    }
+    unpack_tar_or_zip(&archive, &unpack)
+        .with_context(|| format!("unpack failed for tool {}", t.name))?;
     if !unpack.join(exported).exists() {
         bail!("tool {}: `{exported}` not found inside the archive", t.name);
     }
@@ -3061,6 +3059,35 @@ pub(crate) fn download_pinned(
     Ok(())
 }
 
+/// Unpack a zip archive or a tarball into `destination`.
+///
+/// The format is read from the content because downloads are saved without
+/// their extension and a URL's file name need not reflect the format.
+pub(crate) fn unpack_tar_or_zip(archive: &Path, destination: &Path) -> Result<()> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(archive)
+        .with_context(|| format!("opening archive {}", archive.display()))?;
+    let mut magic = [0u8; 4];
+    let is_zip = file.read_exact(&mut magic).is_ok() && &magic == b"PK\x03\x04";
+    if is_zip {
+        // `extract` rejects entries and symlinks that would land outside
+        // `destination`, and restores Unix modes so executables stay runnable.
+        return zip::ZipArchive::new(file)
+            .and_then(|mut zip| zip.extract(destination))
+            .with_context(|| format!("unzipping {}", archive.display()));
+    }
+    // GNU tar and bsdtar both detect the compression from the content.
+    let status = Command::new("tar")
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(destination)
+        .status()
+        .context("running tar")?;
+    ensure!(status.success(), "tar failed on {}", archive.display());
+    Ok(())
+}
+
 /// Provision a pinned macOS artifact, keying its store directory on the source
 /// pin (`{name}-{version}`) alone.
 ///
@@ -3102,6 +3129,30 @@ fn pinned_macos_tool(
 
 fn wrapper_identity(tool_version: &str, settings: impl Serialize) -> Result<String> {
     Ok(sha256_hex(&serde_json::to_vec(&(tool_version, settings))?))
+}
+
+/// Locate the wrapper directory for `identity` and the running Corgi binary.
+///
+/// Wrappers run a copy of the Corgi binary that installed them. Builds of the
+/// same release can link different host libraries, so a copy from another
+/// build may need a loader the sandbox does not mount, and cannot start. The
+/// directory name therefore includes the binary's hash. Action keys keep using
+/// `identity` alone, so a new Corgi binary does not invalidate cached outputs.
+fn wrapper_directory(store: &Store, prefix: &str, identity: &str) -> Result<PathBuf> {
+    static DRIVER_HASH: OnceLock<String> = OnceLock::new();
+    let driver_hash = match DRIVER_HASH.get() {
+        Some(hash) => hash,
+        None => {
+            let hash = crate::store::sha256_file(&std::env::current_exe()?.canonicalize()?)
+                .context("hashing the Corgi binary for its wrappers")?;
+            DRIVER_HASH.get_or_init(|| hash)
+        }
+    };
+    let directory_identity = sha256_hex(&serde_json::to_vec(&(identity, driver_hash))?);
+    Ok(store
+        .root
+        .join("tools")
+        .join(format!("{prefix}-{}", &directory_identity[..16])))
 }
 
 fn ensure_macos(
@@ -3174,8 +3225,7 @@ fn ensure_macos(
             crate::METAL_XCODE_BUILD,
         ),
     )?;
-    let name = format!("macos-wrappers-{}", &identity[..16]);
-    let directory = store.root.join("tools").join(&name);
+    let directory = wrapper_directory(store, "macos-wrappers", &identity)?;
     if !directory.join(crate::macos::CONFIG_FILE).exists() {
         let staging = store.tmp_path("macos-wrappers");
         fs::create_dir_all(&staging)?;
@@ -3196,7 +3246,7 @@ fn ensure_macos(
     touch_tool_marker(&directory);
     Ok(MacosRuntime {
         platform: platform.into(),
-        directory: store.root.join("tools").join(name),
+        directory,
         config,
         bindgen_args,
         identity,
@@ -3246,13 +3296,18 @@ fn ensure_zig(
         Some(version) if target.ends_with("-linux-gnu") => format!("{target}.{version}"),
         _ => target.to_string(),
     };
-    let sysroot = crate::libraries::ensure_sysroot(
-        store,
-        libraries.values(),
-        crate::zig::rust_target(target)?,
-    )?;
+    let rust_target = crate::zig::rust_target(target)?;
+    let sysroot = crate::libraries::ensure_sysroot(store, libraries.values(), rust_target)?;
     let target = crate::zig::target(target)?
         .with_context(|| format!("Corgi's Zig linker does not support target `{target}`"))?;
+    // An older glibc target than the runtime supports keeps Zig's libc++.
+    let cxx_runtime_libraries = match crate::zig::glibc_minor(&target.zig) {
+        Some(minor) if minor >= crate::libraries::CXX_RUNTIME_MIN_GLIBC_MINOR => {
+            crate::libraries::cxx_runtime_libraries(rust_target)
+        }
+        _ => Vec::new(),
+    };
+    let cxx_runtime = crate::libraries::ensure_sysroot(store, &cxx_runtime_libraries, rust_target)?;
     let asset = crate::zig::asset(host)?;
     let zig_executable = ensure_zig_executable(store, host)?;
     let wrapper_identity = wrapper_identity(
@@ -3265,12 +3320,10 @@ fn ensure_zig(
             &target.zig,
             crate::pkg_config::EXECUTABLE,
             sysroot.as_ref().map(|sysroot| &sysroot.identity),
+            cxx_runtime.as_ref().map(|runtime| &runtime.identity),
         ),
     )?;
-    let wrapper_dir = store
-        .root
-        .join("tools")
-        .join(format!("zig-wrappers-{}", &wrapper_identity[..16]));
+    let wrapper_dir = wrapper_directory(store, "zig-wrappers", &wrapper_identity)?;
     let cmake_contents = format!(
         "set(CMAKE_SYSTEM_NAME Linux)\nset(CMAKE_SYSTEM_PROCESSOR {})\nset(CMAKE_C_COMPILER \"{}\")\nset(CMAKE_CXX_COMPILER \"{}\")\nset(CMAKE_AR \"{}\")\nset(CMAKE_RANLIB \"{}\")\n",
         target.cmake_processor,
@@ -3293,6 +3346,11 @@ fn ensure_zig(
         ]
         .iter()
         .all(|name| directory.join(name).exists())
+            && (cxx_runtime.is_none()
+                || directory
+                    .join(crate::zig::CXX_LINK_DIRECTORY)
+                    .join(crate::zig::LIBGCC_S_LINK_FILE)
+                    .exists())
     };
     if !wrapper_is_complete(&wrapper_dir) {
         let staging_dir = store.tmp_path("zig-wrappers");
@@ -3306,6 +3364,26 @@ fn ensure_zig(
             fs::write(
                 staging_dir.join(crate::pkg_config::SYSROOT_FILE),
                 sysroot.root.as_os_str().as_encoded_bytes(),
+            )?;
+        }
+        if let Some(runtime) = &cxx_runtime {
+            fs::write(
+                staging_dir.join(crate::zig::CXX_RUNTIME_FILE),
+                runtime.root.as_os_str().as_encoded_bytes(),
+            )?;
+            let (libstdcxx, libgcc_s) = crate::libraries::cxx_runtime_shared_libraries(
+                &runtime.root,
+                crate::libraries::multiarch(&target.zig),
+            );
+            let link_directory = staging_dir.join(crate::zig::CXX_LINK_DIRECTORY);
+            fs::create_dir_all(&link_directory)?;
+            crate::platform::symlink(
+                &libstdcxx,
+                link_directory.join(crate::zig::LIBSTDCXX_LINK_FILE),
+            )?;
+            crate::platform::symlink(
+                &libgcc_s,
+                link_directory.join(crate::zig::LIBGCC_S_LINK_FILE),
             )?;
         }
         fs::write(staging_dir.join("target"), &target.zig)?;
@@ -3325,6 +3403,10 @@ fn ensure_zig(
     touch_tool_marker(&wrapper_dir);
     // bindgen parses headers with libclang rather than through these wrappers,
     // so it needs the same libc headers spelled out, plus the sysroot's.
+    // TODO(linux): C++ headers are not covered yet. macOS hands bindgen the
+    // compiler's own SDK flags, libc++ included; Linux should add the pinned
+    // libstdc++ directories from `cxx_runtime`, via `-cxx-isystem` so that C
+    // parsing never picks up libstdc++'s `<math.h>` and friends.
     let bindgen_args =
         crate::zig::glibc_header_arguments(&zig_executable, &target.zig).map(|mut arguments| {
             if let Some(sysroot) = &sysroot {
@@ -4046,44 +4128,6 @@ fn touch_git_database(cargo_home: &Path, package_root: &Path) {
     Store::touch_used(&cargo_home.join("git/db").join(repository));
 }
 
-/// How many compiles and build scripts run at once: `CORGI_JOBS`, else the
-/// machine's cargo `build.jobs` (`$CARGO_HOME/config.toml`), else every core.
-///
-/// The one machine setting corgi reads. Parallelism changes how fast a build
-/// goes and how much memory it takes, never what it produces, so it is no
-/// input to any action; and a machine that caps cargo's builds so several can
-/// run at once without swapping wants corgi's capped the same way.
-fn build_jobs() -> usize {
-    let cores = || {
-        std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(4)
-    };
-    if let Some(jobs) = std::env::var("CORGI_JOBS")
-        .ok()
-        .and_then(|jobs| jobs.trim().parse::<usize>().ok())
-        .filter(|&jobs| jobs > 0)
-    {
-        return jobs;
-    }
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".cargo")));
-    let configured = cargo_home.and_then(|home| {
-        ["config.toml", "config"].iter().find_map(|name| {
-            let text = fs::read_to_string(home.join(name)).ok()?;
-            let table: toml::Table = toml::from_str(&text).ok()?;
-            table.get("build")?.get("jobs")?.as_integer()
-        })
-    });
-    match configured {
-        Some(jobs) if jobs > 0 => jobs as usize,
-        // Cargo's negative jobs leave that many cores free.
-        Some(jobs) if jobs < 0 => cores().saturating_sub(jobs.unsigned_abs() as usize).max(1),
-        _ => cores(),
-    }
-}
-
 /// A build script's OUT_DIR inside its action's directory, at the depth
 /// cargo gives it (`target/<profile>/build/<pkg>-<hash>/out`). Build scripts
 /// count on it: Stylo writes its CSS property docs four levels up, into
@@ -4117,6 +4161,8 @@ struct SelectedToolchain {
     supplied_rust: Option<SuppliedRust>,
     /// The toolchain's root, with `bin/rustc` and `bin/cargo`.
     rust_toolchain: PathBuf,
+    /// The sysroot's standard-library workspace, present only under build-std.
+    standard_library_manifest: Option<PathBuf>,
 }
 
 /// Select the build's toolchain, installing the pinned one when Corgi
@@ -4148,26 +4194,120 @@ fn select_toolchain(
     }
     let channel = read_toolchain_pin(dir)?;
     if source == ToolchainSource::Managed {
+        let rust_toolchain = provision_rust_toolchain(store, &channel, host, build_std)?;
+        // A managed toolchain directory is its sysroot.
+        let standard_library_manifest = build_std
+            .then(|| find_standard_library_manifest(&rust_toolchain))
+            .transpose()?;
         return Ok(SelectedToolchain {
             source,
-            rust_toolchain: provision_rust_toolchain(store, &channel, host, build_std)?,
+            rust_toolchain,
             channel,
             native_environment: Vec::new(),
             supplied_rust: None,
+            standard_library_manifest,
         });
     }
-    if build_std {
-        bail!("supplied native toolchains currently require a prebuilt standard library; build-std is not supported");
-    }
     let native_environment = crate::native_toolchain::wrapper_environment(config_env)?;
-    let supplied_rust = SuppliedRust::resolve(&channel, host, &native_environment)?;
+    let supplied_rust = SuppliedRust::resolve(
+        &channel,
+        distributed_rustc_commit(store, &channel)?.as_deref(),
+        host,
+        &native_environment,
+    )?;
+    let standard_library_manifest = build_std
+        .then(|| find_standard_library_manifest(&supplied_rust.sysroot))
+        .transpose()?;
     Ok(SelectedToolchain {
         source,
         channel,
         rust_toolchain: supplied_rust.directory.clone(),
         native_environment,
         supplied_rust: Some(supplied_rust),
+        standard_library_manifest,
     })
+}
+
+/// Locate the standard-library workspace that build-std compiles.
+///
+/// The sources are read in place and never replaced by a download, so a
+/// supplied toolchain must ship its own rust-src component.
+///
+/// # Errors
+///
+/// Fails when `sysroot` lacks the workspace manifest or its lockfile.
+fn find_standard_library_manifest(sysroot: &Path) -> Result<PathBuf> {
+    let manifest = sysroot.join("lib/rustlib/src/rust/library/Cargo.toml");
+    ensure!(
+        manifest.is_file(),
+        "build-std requires the rust-src component in the Rust sysroot at {} (no replacement will be downloaded)",
+        sysroot.display()
+    );
+    let lockfile = manifest.with_file_name("Cargo.lock");
+    ensure!(
+        lockfile.is_file(),
+        "build-std requires the standard library's lockfile at {}",
+        lockfile.display()
+    );
+    Ok(manifest)
+}
+
+/// Read the rustc commit Rust distributed for a dated `nightly-` or `beta-` pin.
+///
+/// Only the commit hash from the channel manifest is kept in the store, so
+/// `corgi fetch` prepares later offline builds. Numbered releases return `None`.
+///
+/// # Errors
+///
+/// Fails when the manifest is not cached and cannot be downloaded, or when it
+/// does not describe the pinned distribution.
+fn distributed_rustc_commit(store: &Store, channel: &str) -> Result<Option<String>> {
+    let Some((name, date)) = ["nightly", "beta"].into_iter().find_map(|name| {
+        let date = channel.strip_prefix(name)?.strip_prefix('-')?;
+        Some((name, date))
+    }) else {
+        return Ok(None);
+    };
+    let directory = store
+        .root
+        .join("tools")
+        .join(format!("rust-manifest-{channel}"));
+    let cached = directory.join("rustc-commit-hash");
+    if let Ok(commit) = fs::read_to_string(&cached) {
+        touch_tool_marker(&directory);
+        return Ok(Some(commit));
+    }
+    let url = format!("https://static.rust-lang.org/dist/{date}/channel-rust-{name}.toml");
+    let manifest = capture(crate::curl().args(["-sSfL", &url]), &format!("curl {url}"))
+        .with_context(|| {
+            format!("downloading the {channel} channel manifest to verify supplied Rust; run `corgi fetch` with network access")
+        })?;
+    let commit = rustc_commit_from_channel_manifest(&manifest, date)?;
+    fs::create_dir_all(&directory)?;
+    store.write_atomic(&cached, commit.as_bytes())?;
+    touch_tool_marker(&directory);
+    Ok(Some(commit))
+}
+
+fn rustc_commit_from_channel_manifest(manifest: &str, date: &str) -> Result<String> {
+    let manifest: toml::Table =
+        toml::from_str(manifest).context("parsing the Rust channel manifest")?;
+    let actual_date = manifest.get("date").and_then(|date| date.as_str());
+    ensure!(
+        actual_date == Some(date),
+        "Rust channel manifest is dated {actual_date:?}, not {date}"
+    );
+    let commit = manifest
+        .get("pkg")
+        .and_then(|packages| packages.get("rustc"))
+        .and_then(|rustc| rustc.get("git_commit_hash"))
+        .and_then(|commit| commit.as_str())
+        .context("Rust channel manifest has no rustc commit")?;
+    ensure!(
+        commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Rust channel manifest has an invalid rustc commit {commit:?}"
+    );
+    Ok(commit.to_string())
 }
 
 /// Install the pinned Rust toolchain and return its path in the store. That
@@ -4752,6 +4892,10 @@ pub struct BuildOpts {
     pub clippy_args: Vec<String>,
     pub timings: bool,
     pub no_incremental: bool,
+    /// Reject dependency resolution that would update the project's lockfile.
+    pub locked: bool,
+    /// Report exported artifacts using Cargo's JSON message format.
+    pub json: bool,
     pub no_run: bool,
     /// Ignore cached successful test results while retaining build cache hits.
     pub force_tests: bool,
@@ -4958,7 +5102,12 @@ pub fn fmt(
     let (toolchain_bin, rustfmt_bin) =
         if ToolchainSource::for_formatting() == ToolchainSource::Supplied {
             let environment = crate::native_toolchain::wrapper_environment(&[])?;
-            let rust = SuppliedRust::resolve(&channel, &host, &environment)?;
+            let rust = SuppliedRust::resolve(
+                &channel,
+                distributed_rustc_commit(&store, &channel)?.as_deref(),
+                &host,
+                &environment,
+            )?;
             crate::native_toolchain::required_component(&rust.directory, "rustfmt")?;
             crate::native_toolchain::required_component(&rust.directory, "cargo-fmt")?;
             let bin = rust.directory.join("bin");
@@ -5050,6 +5199,11 @@ pub fn fetch(store: Store, dir: &Path) -> Result<()> {
             corgi_toml.glibc.as_deref(),
         )?;
     }
+    if toolchain.source == ToolchainSource::Supplied {
+        // Supplied toolchains build only for the host natively; other
+        // targets use Zig, whose wrappers are generated without network.
+        ensure_zig_executable(&store, &host)?;
+    }
     // A build only provisions the tools its graph activates. Without a plan,
     // fetch takes every tool that could be active on this host.
     for tool in corgi_toml.tools.values() {
@@ -5064,7 +5218,8 @@ pub fn fetch(store: Store, dir: &Path) -> Result<()> {
         &store_cargo_home(&store),
         &project.cargo_config_paths,
         &project.manifest,
-        build_std,
+        toolchain.standard_library_manifest.as_deref(),
+        false,
     )
 }
 
@@ -5097,7 +5252,19 @@ pub fn build(store: Store, dir: &Path, mut opts: BuildOpts) -> Result<()> {
     let path = store_root.join("reports").join(format!("{}.json", run.id));
     let recorder = Arc::new(crate::report::Recorder::new_at(run, monotonic_started_at));
     recorder.update(|report| report.run.outcome.stage = Some("setup".to_string()));
-    let result = build_inner(store, dir, opts, host_platform, Arc::clone(&recorder));
+    let json = opts.json;
+    let mut result = build_inner(store, dir, opts, host_platform, Arc::clone(&recorder));
+    if json {
+        // Keep the build's own error, and still record the run, if stdout is gone.
+        if let Err(error) = cargo_messages::finished(result.is_ok()) {
+            match result {
+                Ok(()) => result = Err(error),
+                Err(_) => {
+                    eprintln!("corgi warning: could not write build-finished message: {error:#}")
+                }
+            }
+        }
+    }
     if result.is_err() {
         let end_ns = recorder.elapsed_ns();
         recorder.update(|report| {
@@ -5194,6 +5361,8 @@ fn build_inner(
         clippy_args,
         timings,
         no_incremental,
+        locked,
+        json,
         no_run,
         force_tests,
         test_timeout,
@@ -5234,6 +5403,12 @@ fn build_inner(
             bail!("{var} is set; corgi only honors rustflags from .cargo/config.toml");
         }
     }
+    let jobs = crate::config::jobs(
+        &dir,
+        std::thread::available_parallelism()
+            .map(|parallelism| parallelism.get())
+            .unwrap_or(4),
+    )?;
 
     let host_guess = host_platform.triple();
     let SelectedToolchain {
@@ -5242,6 +5417,7 @@ fn build_inner(
         native_environment,
         supplied_rust,
         rust_toolchain,
+        standard_library_manifest,
     } = select_toolchain(
         &store,
         host_platform,
@@ -5595,7 +5771,8 @@ fn build_inner(
                 Path::new(&cargo_home),
                 &cargo_config_paths,
                 &manifest,
-                build_std,
+                standard_library_manifest.as_deref(),
+                locked,
             )?;
             // The plan fingerprint hashes Cargo.lock after Cargo can update it.
             // metadata for package details only (paths, links, metadata tables);
@@ -5617,12 +5794,12 @@ fn build_inner(
                 meta_cmd.env("RUSTC_BOOTSTRAP", "1");
             }
             let mut meta_json = capture_with_live_stderr(&mut meta_cmd, "cargo metadata")?;
-            if build_std {
+            if let Some(standard_library_manifest) = &standard_library_manifest {
                 let mut standard_library_metadata = cargo_command();
                 standard_library_metadata
                     .args(["metadata", "--format-version", "1", "--locked"])
                     .arg("--manifest-path")
-                    .arg(standard_library_manifest(&rust_toolchain))
+                    .arg(standard_library_manifest)
                     .env("RUSTC_BOOTSTRAP", "1");
                 let standard_library_json = capture_with_live_stderr(
                     &mut standard_library_metadata,
@@ -6323,7 +6500,8 @@ fn build_inner(
         target_probe,
         timings,
         incremental,
-        jobserver: jobserver::Client::new(build_jobs()).context("creating jobserver")?,
+        jobserver: jobserver::Client::new(jobs).context("creating jobserver")?,
+        jobs,
         idents,
         action_plans: Vec::new(),
         logical_pkg_ids,
@@ -6454,6 +6632,9 @@ fn build_inner(
                     // Export the harness before running it, so even a failing test
                     // leaves a debuggable binary behind.
                     let dest = ctx.export_binary(i, m, &r.res)?;
+                    if json {
+                        cargo_messages::artifact(&ctx, i, r, std::slice::from_ref(&dest))?;
+                    }
                     if no_run {
                         written.push(dest);
                         continue;
@@ -6490,6 +6671,7 @@ fn build_inner(
 
             let requested_outputs = requested_units(&ctx);
             for (i, u) in ctx.units.iter().enumerate() {
+                let mut filenames = Vec::new();
                 if !matches!(mode, Mode::Build | Mode::Run | Mode::Test | Mode::Bench) {
                     break;
                 }
@@ -6501,6 +6683,7 @@ fn build_inner(
                     if let Some(r) = results[i].get() {
                         let m = r.main.as_ref().context("bin artifact missing")?;
                         let dest = ctx.export_binary(i, m, &r.res)?;
+                        filenames.push(dest.clone());
                         written.push(dest);
                     }
                 }
@@ -6512,10 +6695,19 @@ fn build_inner(
                                 || o.name.ends_with(".so")
                             {
                                 let dest = ctx.export_binary(i, o, &r.res)?;
+                                filenames.push(dest.clone());
                                 written.push(dest);
                             }
                         }
                     }
+                }
+                if json && u.is_root && !filenames.is_empty() {
+                    cargo_messages::artifact(
+                        &ctx,
+                        i,
+                        results[i].get().context("exported artifact missing")?,
+                        &filenames,
+                    )?;
                 }
             }
             finish_report_stage(&recorder, "export", report_stage_start);
@@ -7071,20 +7263,17 @@ fn capture(cmd: &mut Command, what: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The standard library workspace shipped with a build-std toolchain.
-fn standard_library_manifest(toolchain: &Path) -> PathBuf {
-    toolchain.join("lib/rustlib/src/rust/library/Cargo.toml")
-}
-
 /// Download every source planning needs into `cargo_home`: the project's
-/// dependencies and, under build-std, the standard library's.
+/// dependencies and, under build-std, those of `standard_library_manifest`.
 fn fetch_dependencies(
     toolchain: &Path,
     cargo_home: &Path,
     cargo_config_paths: &[PathBuf],
     manifest: &Path,
-    build_std: bool,
+    standard_library_manifest: Option<&Path>,
+    locked: bool,
 ) -> Result<()> {
+    let build_std = standard_library_manifest.is_some();
     let environment = std::env::vars_os().collect();
     let cargo_command = || {
         let mut command = isolated_cargo_command(
@@ -7096,8 +7285,8 @@ fn fetch_dependencies(
         command.env("RUSTC", toolchain.join("bin/rustc"));
         command
     };
-    // Try --locked first because it never writes. If the lockfile is stale,
-    // let Cargo update it, as a normal `cargo fetch` invocation does.
+    // Try --locked first because it never writes. Only an unlocked invocation
+    // may retry with the normal Cargo lockfile-update behavior.
     let mut fetch_locked = cargo_command();
     fetch_locked
         .args(["fetch", "--locked", "--manifest-path"])
@@ -7105,7 +7294,10 @@ fn fetch_dependencies(
     if build_std {
         fetch_locked.env("RUSTC_BOOTSTRAP", "1");
     }
-    if capture_with_live_stderr(&mut fetch_locked, "cargo fetch --locked").is_err() {
+    if let Err(error) = capture_with_live_stderr(&mut fetch_locked, "cargo fetch --locked") {
+        if locked {
+            return Err(error);
+        }
         status!("Updating", "Cargo.lock");
         let mut fetch = cargo_command();
         fetch.args(["fetch", "--manifest-path"]).arg(manifest);
@@ -7114,13 +7306,13 @@ fn fetch_dependencies(
         }
         capture_with_live_stderr(&mut fetch, "cargo fetch")?;
     }
-    if build_std {
+    if let Some(standard_library_manifest) = standard_library_manifest {
         // Cargo resolves -Zbuild-std against the toolchain's own lockfile,
         // which is part of the pinned toolchain and must never be rewritten.
         let mut standard_library = cargo_command();
         standard_library
             .args(["fetch", "--locked", "--manifest-path"])
-            .arg(standard_library_manifest(toolchain))
+            .arg(standard_library_manifest)
             .env("RUSTC_BOOTSTRAP", "1");
         capture_with_live_stderr(&mut standard_library, "cargo fetch for build-std")?;
     }
@@ -8230,10 +8422,9 @@ fn run_tests_inner(
     let queue = Mutex::new(queue);
     let outcomes = Mutex::new(Vec::<TimedTestOutcome>::new());
     let reporter = Mutex::new(());
-    let worker_count = std::thread::available_parallelism()
-        .map(|parallelism| parallelism.get())
-        .unwrap_or(4)
-        .min(uncached_test_count.max(1));
+    // Every worker holds a jobserver token while its test runs, so threads
+    // beyond `jobs` would only block.
+    let worker_count = ctx.jobs.min(uncached_test_count.max(1));
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| loop {
@@ -10377,6 +10568,92 @@ mod tool_url_tests {
 }
 
 #[cfg(test)]
+mod unpack_tests {
+    use super::unpack_tar_or_zip;
+    use std::fs;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn work_directory(name: &str) -> PathBuf {
+        let work =
+            std::env::temp_dir().join(format!("corgi-unpack-test-{name}-{}", std::process::id()));
+        fs::remove_dir_all(&work).ok();
+        fs::create_dir_all(&work).unwrap();
+        work
+    }
+
+    #[test]
+    fn zip_archives_unpack_with_their_unix_modes() {
+        let work = work_directory("zip");
+        let archive = work.join("archive");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        writer
+            .start_file("lib/libwebrtc.a", options.unix_permissions(0o644))
+            .unwrap();
+        writer.write_all(b"archive").unwrap();
+        writer
+            .start_file("bin/tool", options.unix_permissions(0o755))
+            .unwrap();
+        writer.write_all(b"#!/bin/sh\n").unwrap();
+        writer.finish().unwrap();
+
+        let destination = work.join("unpack");
+        fs::create_dir_all(&destination).unwrap();
+        unpack_tar_or_zip(&archive, &destination).unwrap();
+
+        assert_eq!(
+            fs::read(destination.join("lib/libwebrtc.a")).unwrap(),
+            b"archive"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |path: &str| {
+                fs::metadata(destination.join(path))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode("bin/tool"), 0o755);
+            assert_eq!(mode("lib/libwebrtc.a"), 0o644);
+        }
+        fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn compressed_tarballs_still_unpack_with_tar() {
+        let work = work_directory("tar");
+        let source = work.join("source");
+        fs::create_dir_all(source.join("bin")).unwrap();
+        fs::write(source.join("bin/tool"), "tool").unwrap();
+        let archive = work.join("archive");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&source)
+            .arg("bin")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let destination = work.join("unpack");
+        fs::create_dir_all(&destination).unwrap();
+        unpack_tar_or_zip(&archive, &destination).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(destination.join("bin/tool")).unwrap(),
+            "tool"
+        );
+        fs::remove_dir_all(&work).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tool_shim_tests;
 
 #[cfg(all(test, unix))]
@@ -10409,7 +10686,8 @@ mod tool_scope_tests {
 #[cfg(test)]
 mod toolchain_pin_tests {
     use super::{
-        managed_rustc_version, read_toolchain_pin_with, toolchain_channel_from_rustc_version,
+        managed_rustc_version, read_toolchain_pin_with, rustc_commit_from_channel_manifest,
+        toolchain_channel_from_rustc_version,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -10453,6 +10731,25 @@ mod toolchain_pin_tests {
             )
             .unwrap(),
             "beta-2026-03-20"
+        );
+    }
+
+    #[test]
+    fn channel_manifest_yields_the_distributed_rustc_commit() {
+        let commit = "f46ec5218fe7829ac18323b5ee0b409a63169f27";
+        let manifest = format!(
+            "date = \"2026-07-01\"\n[pkg.rustc]\n\
+             version = \"1.98.0-nightly (f46ec5218 2026-06-30)\"\n\
+             git_commit_hash = \"{commit}\"\n"
+        );
+
+        assert_eq!(
+            rustc_commit_from_channel_manifest(&manifest, "2026-07-01").unwrap(),
+            commit
+        );
+        assert!(rustc_commit_from_channel_manifest(&manifest, "2026-06-30").is_err());
+        assert!(
+            rustc_commit_from_channel_manifest("date = \"2026-07-01\"\n", "2026-07-01").is_err()
         );
     }
 
