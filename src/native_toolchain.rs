@@ -215,6 +215,13 @@ impl NativeToolchain {
             compiler.clone(),
             shell.clone(),
         ];
+        // `#!/bin/sh` is where a script names its shell, and a pinned tool
+        // may be one, as on a managed Linux toolchain. Under a Nix shell the
+        // `sh` on PATH is seldom the one /bin/sh names, so /bin/sh is granted
+        // in its own right; the resolver keys what it resolves to.
+        if cfg!(target_os = "linux") && Path::new("/bin/sh").exists() {
+            roots.push(PathBuf::from("/bin/sh"));
+        }
         for (name, value) in &environment {
             if matches!(name.as_str(), "DEVELOPER_DIR" | "SDKROOT") && !value.is_empty() {
                 ensure!(Path::new(value).exists(), "{name} does not exist: {value}");
