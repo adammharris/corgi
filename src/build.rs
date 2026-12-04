@@ -11005,8 +11005,14 @@ fn compile(
     let mut link_args: Vec<String> = Vec::new();
     if matches!(unit.kind, Kind::Bin) {
         link_args = bs.link_args.clone();
-        // native lib search paths from all transitive build scripts must be
-        // visible when linking the final binary
+    }
+    // Native lib search paths from all transitive build scripts must be
+    // visible to whatever links them: a binary, and as much a test harness,
+    // a build script or a cdylib (`unit_links`). A test binary of a crate
+    // that reaches OpenSSL through native-tls otherwise links without its
+    // `-L` and fails to find -lssl, unless something outside the build
+    // (NIX_LDFLAGS in a Nix shell) happens to name the directory.
+    if unit_links(unit) {
         for i in dependency_closure(ctx, unit.deps.iter().map(|dependency| dependency.unit)) {
             if let Some(r) = results[i].get() {
                 if let Some(b) = &r.res.bs {
