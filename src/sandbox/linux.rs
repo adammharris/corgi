@@ -173,6 +173,49 @@ pub fn host_runtime_paths(store: &Store, rustc: &Path) -> Result<(Vec<PathBuf>, 
     Ok((paths.into_iter().collect(), identity))
 }
 
+/// The ELF interpreter and shared libraries `executable` loads, as `ldd`
+/// reports them, to grant it in the sandbox. Unkeyed: for a copy of Corgi's
+/// own binary, whose behaviour TOOL_VERSION keys (see `wrapper_directory`).
+pub fn executable_runtime_paths(executable: &Path) -> Result<Vec<PathBuf>> {
+    let output = Command::new("ldd")
+        .arg(executable)
+        .output()
+        .with_context(|| format!("inspecting runtime libraries of {}", executable.display()))?;
+    ensure!(
+        output.status.success(),
+        "ldd {} failed: {}",
+        executable.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut paths = BTreeSet::new();
+    for line in String::from_utf8(output.stdout)?.lines() {
+        ensure!(
+            !line.contains(" => not found"),
+            "missing runtime dependency of {}: {line}",
+            executable.display()
+        );
+        // `libc.so.6 => /path (0x…)`, or the loader as `/path (0x…)`. An `ldd`
+        // from another glibc names the binary's own loader, its PT_INTERP, on
+        // the left (`/its/ld.so => /ldd's/ld.so`): the left is what the
+        // kernel runs, so both sides are granted.
+        let (left, right) = line.split_once(" => ").unwrap_or((line, ""));
+        for library in [left.trim(), right] {
+            let library = library.split_whitespace().next().unwrap_or("");
+            if library.starts_with('/') {
+                let path = PathBuf::from(library);
+                paths.insert(
+                    if path.components().any(|part| part == Component::ParentDir) {
+                        fs::canonicalize(path)?
+                    } else {
+                        path
+                    },
+                );
+            }
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
 impl LinuxSandbox {
     /// Construct a sandbox command; the caller supplies arguments and environment.
     ///

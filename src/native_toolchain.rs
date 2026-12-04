@@ -41,6 +41,11 @@ const WRAPPER_ENVIRONMENT: &[&str] = &[
     "NIX_DONT_SET_RPATH",
     "NIX_ENFORCE_NO_NATIVE",
     "NIX_DEBUG",
+    // Where a host build script's `pkg-config` finds the supplied libraries'
+    // `.pc` files (a Nix shell sets it from its inputs). Keyed, and its Nix
+    // store paths are granted, as the flags above are. Corgi answers the
+    // queries itself; see `ensure_supplied_pkg_config` in build.rs.
+    "PKG_CONFIG_PATH",
 ];
 
 pub struct SuppliedRust {

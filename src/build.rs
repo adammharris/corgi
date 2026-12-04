@@ -544,6 +544,10 @@ pub struct Ctx {
     /// Build standard-library units from this toolchain's pinned rust-src.
     build_std: bool,
     zig: Option<ZigRuntime>,
+    /// Corgi's own `pkg-config` for host build scripts under a supplied Linux
+    /// toolchain whose environment names a `PKG_CONFIG_PATH`; see
+    /// [`ensure_supplied_pkg_config`].
+    supplied_pkg_config: Option<PathBuf>,
     /// The requested target's toolchain, when corgi.toml has a probe for it.
     target_probe: Option<crate::target_probe::TargetProbe>,
     /// Emit a per-unit timing report (target/corgi-timings/).
@@ -3155,6 +3159,48 @@ fn wrapper_directory(store: &Store, prefix: &str, identity: &str) -> Result<Path
         .join(format!("{prefix}-{}", &directory_identity[..16])))
 }
 
+/// Corgi's `pkg-config` for host build scripts under a supplied Linux
+/// toolchain, returning the path build scripts receive as `PKG_CONFIG`.
+///
+/// A supplied toolchain is the host's own, a Nix shell's on NixOS, and its
+/// libraries' `.pc` files are on the `PKG_CONFIG_PATH` it exports; nothing
+/// else in the sandbox can run a `pkg-config` (the Nix one is a wrapper keyed
+/// on role variables). Corgi answers from that path alone, as it answers a Zig
+/// target from its sysroot: no default search path, so a probe never sees a
+/// library the environment did not name. Like the Zig wrappers, the directory
+/// holds a copy of this binary, and its name carries the binary's hash.
+fn ensure_supplied_pkg_config(store: &Store, host: &str) -> Result<PathBuf> {
+    let identity = wrapper_identity(TOOL_VERSION, ("supplied-pkg-config", host))?;
+    let directory = wrapper_directory(store, "supplied-pkg-config", &identity)?;
+    let executable = directory.join(crate::pkg_config::EXECUTABLE);
+    let complete = |directory: &Path| {
+        ["driver", crate::pkg_config::EXECUTABLE, "target"]
+            .iter()
+            .all(|name| directory.join(name).exists())
+    };
+    if !complete(&directory) {
+        let staging = store.tmp_path("supplied-pkg-config");
+        let _staging = compiler_race::Staging(vec![staging.clone()]);
+        fs::create_dir_all(&staging)?;
+        fs::copy(
+            std::env::current_exe()?.canonicalize()?,
+            staging.join("driver"),
+        )?;
+        crate::platform::symlink("driver", staging.join(crate::pkg_config::EXECUTABLE))?;
+        // `pkg_config::is_invocation` recognizes a wrapper by this file; with
+        // no sysroot beside it, the target only names the platform.
+        fs::write(staging.join("target"), host)?;
+        fs::create_dir_all(directory.parent().unwrap())?;
+        match fs::rename(&staging, &directory) {
+            Ok(()) => {}
+            Err(_) if complete(&directory) => {}
+            Err(error) => return Err(error).context("publishing the supplied pkg-config"),
+        }
+    }
+    touch_tool_marker(&directory);
+    Ok(executable)
+}
+
 fn ensure_macos(
     store: &Store,
     host: &str,
@@ -5615,6 +5661,24 @@ fn build_inner(
         .as_ref()
         .map(|native| native.runtime_paths.clone())
         .unwrap_or_default();
+    let supplied_pkg_config = match &native_toolchain {
+        Some(native)
+            if host_platform == HostPlatform::Linux
+                && native
+                    .environment
+                    .iter()
+                    .any(|(name, _)| name == "PKG_CONFIG_PATH") =>
+        {
+            let wrapper = ensure_supplied_pkg_config(&store, &host_guess)?;
+            // The driver is a copy of this binary: grant what it loads, unkeyed,
+            // as the managed runtime grants Corgi's own libraries.
+            runtime_paths.extend(crate::sandbox::linux::executable_runtime_paths(
+                &wrapper.with_file_name("driver"),
+            )?);
+            Some(wrapper)
+        }
+        _ => None,
+    };
     let host_dependencies =
         if host_platform == HostPlatform::Linux && toolchain_source == ToolchainSource::Managed {
             let (paths, identity) = host_runtime_paths(&store, Path::new(&rustc))?;
@@ -6497,6 +6561,7 @@ fn build_inner(
         target,
         build_std,
         zig: zig_runtime,
+        supplied_pkg_config,
         target_probe,
         timings,
         incremental,
@@ -10654,6 +10719,8 @@ mod unpack_tests {
 }
 
 #[cfg(test)]
+mod supplied_pkg_config_tests;
+#[cfg(test)]
 mod tool_shim_tests;
 
 #[cfg(all(test, unix))]
@@ -11567,8 +11634,20 @@ fn build_script_environment<'a>(
         }
     }
     env.extend(ctx.config_env.iter().cloned());
+    // Unkeyed, as the Zig wrappers' paths are: the wrapper's name carries the
+    // binary's hash, and what it answers is keyed through PKG_CONFIG_PATH and
+    // TOOL_VERSION.
+    if let Some(pkg_config) = ctx
+        .supplied_pkg_config
+        .as_ref()
+        .filter(|_| target_zig.is_none())
+    {
+        env.push(("PKG_CONFIG".into(), pkg_config.display().to_string()));
+    }
     if let Some((zig, target)) = target_zig {
-        env.retain(|(name, _)| name != "BINDGEN_EXTRA_CLANG_ARGS");
+        // The supplied PKG_CONFIG_PATH names the host's libraries; a Zig
+        // target answers from its own sysroot.
+        env.retain(|(name, _)| name != "BINDGEN_EXTRA_CLANG_ARGS" && name != "PKG_CONFIG_PATH");
         env.extend(zig.build_script_environment());
         let target_environment = target.replace('-', "_");
         for (name, value) in [
