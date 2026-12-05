@@ -11268,19 +11268,22 @@ fn compile(
         }
     }
     // After the host's: the last -Clinker is the one rustc takes.
-    if let Some(linker) = ctx
+    let probe_linker = ctx
         .target_probe
         .as_ref()
         .and_then(|probe| probe.linker.as_ref())
-        .filter(|_| !ctx.units[uidx].host)
-    {
+        .filter(|_| !ctx.units[uidx].host);
+    if let Some(linker) = probe_linker {
         cmd.arg("-C").arg(format!("linker={}", linker.display()));
     }
     for f in pflags {
         cmd.arg(f);
     }
+    // A supplied compiler links the host's units, and a target's only when
+    // its probe names no linker: the probe's is the one that can link it
+    // (an Apple target's Mach-O, which a Linux compiler cannot).
     if let Some(native) = ctx.toolchain.supplied() {
-        if unit.host || ctx.target.is_none() || ctx.zig.is_none() {
+        if unit.host || ctx.target.is_none() || (ctx.zig.is_none() && probe_linker.is_none()) {
             cmd.arg("-C")
                 .arg(format!("linker={}", native.compiler.display()));
         }
