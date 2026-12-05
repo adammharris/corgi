@@ -239,6 +239,18 @@ struct MetaOut {
     action: Arc<ResolvedAction>,
     /// Pool-addressed (key-spliced) file name of the rmeta.
     file: String,
+    /// Published mid-codegen into `pool-meta/`, not yet `pool/`.
+    early: bool,
+}
+
+impl MetaOut {
+    fn path(&self, ctx: &Ctx) -> PathBuf {
+        if self.early {
+            ctx.store.early_metadata_dir().join(&self.file)
+        } else {
+            ctx.pool.join(&self.file)
+        }
+    }
 }
 
 /// The crate type a unit compiles as (mirrors the logic in `compile`).
@@ -3974,6 +3986,13 @@ fn clean_trim(store: &Store, older_than: Option<std::time::Duration>) -> Result<
             }
         }
         if fs::remove_file(&f).is_ok() {
+            files += 1;
+        }
+    }
+    // pool-meta/: early metadata, which only a compile running at that moment
+    // reads; the finished action's own rmeta lands in pool/.
+    for f in read_dir_paths(&store.early_metadata_dir())? {
+        if stale_artifact(&f) && fs::remove_file(&f).is_ok() {
             files += 1;
         }
     }
@@ -9446,6 +9465,7 @@ fn schedule(
             let _ = metas[index].set(MetaOut {
                 action: result.action.clone(),
                 file: Store::pool_file_name(&metadata.name, &result.action.key),
+                early: false,
             });
         }
     }
@@ -9554,6 +9574,7 @@ fn schedule(
                         let _ = metas[idx].set(MetaOut {
                             action: ur.action.clone(),
                             file: Store::pool_file_name(&rm.name, &ur.action.key),
+                            early: false,
                         });
                     }
                     for &j in &rdeps_meta[idx] {
@@ -10287,13 +10308,17 @@ fn run_rustc_streaming(
                         .file_name()
                         .map(|f| f.to_string_lossy().into_owned())
                         .unwrap_or_default();
+                    // Into pool-meta/, not pool/: a compile that never finishes
+                    // must not leave a metadata-only candidate where a link
+                    // looks for this crate's rlib.
                     let pool_name = Store::pool_file_name(&file, &action.key);
-                    ctx.store.materialize_pool(&hash, &pool_name, false)?;
+                    ctx.store.materialize_early_metadata(&hash, &pool_name)?;
                     fire_meta(
                         uidx,
                         MetaOut {
                             action: action.clone(),
                             file: pool_name,
+                            early: true,
                         },
                     );
                     resolved_action = Some(action);
@@ -10958,7 +10983,7 @@ fn compile(
     let default_bs = BuildScriptOut::default();
     let mut bs: &BuildScriptOut = &default_bs;
     let mut out_key = String::new();
-    let mut externs: Vec<(String, String)> = Vec::new();
+    let mut externs: Vec<(String, PathBuf)> = Vec::new();
     for d in &unit.deps {
         if let DependencyRole::Extern(name) = &d.role {
             if self_pipelined && is_pipelined(ctx, d.unit) {
@@ -10966,12 +10991,12 @@ fn compile(
                 // Its resolved producer key and predictable filename are
                 // incorporated into the consumer's execution specification.
                 let m = metas[d.unit].get().context("dependency rmeta missing")?;
-                externs.push((name.clone(), m.file.clone()));
+                externs.push((name.clone(), m.path(ctx)));
             } else {
                 let r = results[d.unit].get().context("dependency result missing")?;
                 let m = r.main.as_ref().context("dependency artifact missing")?;
                 let file = Store::pool_file_name(&m.name, &r.action.key);
-                externs.push((name.clone(), file));
+                externs.push((name.clone(), ctx.pool.join(file)));
             }
         } else if matches!(d.role, DependencyRole::BuildScriptOutput) {
             let r = results[d.unit].get().context("dependency result missing")?;
@@ -11323,9 +11348,20 @@ fn compile(
     cmd.arg("--out-dir").arg(&outdir);
     cmd.arg("-L")
         .arg(format!("dependency={}", ctx.pool.display()));
-    for (name, file) in &externs {
+    // Metadata published mid-codegen satisfies a compile that only reads
+    // metadata. A link needs every rlib, so it never searches there: rustc
+    // takes any candidate with the right crate hash, and an rmeta whose
+    // compile never finished would fail the link ("required to be available
+    // in rlib format").
+    if !is_linking(ctx, uidx) {
+        cmd.arg("-L").arg(format!(
+            "dependency={}",
+            ctx.store.early_metadata_dir().display()
+        ));
+    }
+    for (name, path) in &externs {
         cmd.arg("--extern")
-            .arg(format!("{name}={}", ctx.pool.join(file).display()));
+            .arg(format!("{name}={}", path.display()));
     }
     // A proc-macro target gets the compiler's own `proc_macro` crate in
     // every mode — including its --test harness, which compiles as a plain

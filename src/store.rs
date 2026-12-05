@@ -368,6 +368,7 @@ impl Store {
         for d in [
             "cache",
             "pool",
+            "pool-meta",
             "outdirs",
             "tmp",
             "reports",
@@ -660,7 +661,29 @@ impl Store {
         file_name: &str,
         executable: bool,
     ) -> Result<PathBuf> {
-        let dest = self.root.join("pool").join(file_name);
+        self.materialize_into(&self.root.join("pool"), hash, file_name, executable)
+    }
+
+    /// Metadata a pipelined compile publishes before its codegen finishes.
+    /// Kept apart from `pool/`, which links search: if the compile never
+    /// finishes, its rmeta is the only candidate of that crate without an
+    /// rlib, and rustc would pick it for a link as readily as a complete one.
+    pub fn early_metadata_dir(&self) -> PathBuf {
+        self.root.join("pool-meta")
+    }
+
+    pub fn materialize_early_metadata(&self, hash: &str, file_name: &str) -> Result<PathBuf> {
+        self.materialize_into(&self.early_metadata_dir(), hash, file_name, false)
+    }
+
+    fn materialize_into(
+        &self,
+        directory: &Path,
+        hash: &str,
+        file_name: &str,
+        executable: bool,
+    ) -> Result<PathBuf> {
+        let dest = directory.join(file_name);
         if fs::symlink_metadata(&dest).is_ok() {
             return Ok(dest);
         }
@@ -1711,5 +1734,43 @@ mod scan_tests {
         let mut tail = vec![b'z'; (1 << 16) * 2];
         tail.extend_from_slice(needle);
         assert!(scan(&tail, needle));
+    }
+}
+
+#[cfg(test)]
+mod materialize_tests {
+    use super::Store;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(name: &str) -> (Store, Fixture) {
+        let root =
+            std::env::temp_dir().join(format!("corgi-materialize-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::new(root.clone()).unwrap();
+        (store, Fixture(root))
+    }
+
+    #[test]
+    fn early_metadata_stays_out_of_the_pool_that_links_search() {
+        let (store, _fixture) = store("early");
+        let hash = store.insert_bytes(b"rust metadata").unwrap();
+        let path = store
+            .materialize_early_metadata(&hash, "libfoo-aaaa-bbbb.rmeta")
+            .unwrap();
+        assert_eq!(
+            path,
+            store.early_metadata_dir().join("libfoo-aaaa-bbbb.rmeta")
+        );
+        assert!(path.exists());
+        assert!(!store.root.join("pool/libfoo-aaaa-bbbb.rmeta").exists());
     }
 }
