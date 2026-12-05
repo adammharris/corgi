@@ -688,17 +688,31 @@ impl Store {
             return Ok(dest);
         }
         let src = self.cache_path(hash);
-        if executable {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&src)?.permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&src, perms)?;
+        // In a store shared with another user, a blob that user wrote can be
+        // neither chmodded by us nor, under fs.protected_hardlinks,
+        // hard-linked. The pool then gets a copy of our own.
+        if !executable || mark_executable(&src)? {
+            match fs::hard_link(&src, &dest) {
+                Ok(()) => return Ok(dest),
+                Err(_) if dest.exists() => return Ok(dest),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => return Err(e).with_context(|| format!("materialize {}", dest.display())),
+            }
         }
-        match fs::hard_link(&src, &dest) {
-            Ok(()) => {}
-            Err(_) if dest.exists() => {}
-            Err(e) => return Err(e).with_context(|| format!("materialize {}", dest.display())),
-        }
+        let tmp = self.tmp_path("pool");
+        let copied = fs::copy(&src, &tmp).and_then(|_| {
+            if executable {
+                add_execute_permission(&tmp)?;
+            }
+            // Like the hard link: the first writer wins, an existing name is
+            // never re-pointed.
+            match fs::hard_link(&tmp, &dest) {
+                Err(_) if dest.exists() => Ok(()),
+                result => result,
+            }
+        });
+        let _ = fs::remove_file(&tmp);
+        copied.with_context(|| format!("materialize a copy at {}", dest.display()))?;
         Ok(dest)
     }
 
@@ -920,12 +934,30 @@ impl Store {
                     let destination = stage.join(file_name);
                     // Both names share the CAS inode. Prevent an accidental
                     // in-place write through the exported name from corrupting it.
+                    // Only the blob's owner can; another user of a shared store
+                    // gets a copy below, which cannot write through to it.
                     let mut permissions = fs::metadata(&source)?.permissions();
-                    permissions.set_readonly(true);
-                    fs::set_permissions(&source, permissions)?;
-                    match fs::hard_link(&source, &destination) {
+                    let owned = permissions.readonly() || {
+                        permissions.set_readonly(true);
+                        match fs::set_permissions(&source, permissions) {
+                            Ok(()) => true,
+                            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                                false
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    };
+                    let linked = if owned {
+                        fs::hard_link(&source, &destination)
+                    } else {
+                        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                    };
+                    match linked {
                         Ok(()) => {}
-                        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                        Err(error)
+                            if error.raw_os_error() == Some(libc::EXDEV)
+                                || error.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
                             fs::copy(&source, &destination)?;
                         }
                         Err(error) => {
@@ -1112,6 +1144,30 @@ impl Store {
                 self.write_atomic(hint_path, &bytes).ok();
             }
         }
+    }
+}
+
+/// Add execute permission wherever read permission is, keeping the rest of the
+/// mode: a group-writable blob in a shared store stays group-writable.
+fn add_execute_permission(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = fs::metadata(path)?.permissions();
+    let mode = permissions.mode();
+    let wanted = mode | ((mode & 0o444) >> 2);
+    if wanted != mode {
+        permissions.set_mode(wanted);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+/// Make a CAS blob executable in place. False when it is not and only its
+/// owner, another user of a shared store, could make it so.
+fn mark_executable(path: &Path) -> Result<bool> {
+    match add_execute_permission(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("marking {} executable", path.display())),
     }
 }
 
@@ -1739,8 +1795,9 @@ mod scan_tests {
 
 #[cfg(test)]
 mod materialize_tests {
-    use super::Store;
+    use super::{add_execute_permission, Store};
     use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
 
     struct Fixture(PathBuf);
@@ -1772,5 +1829,29 @@ mod materialize_tests {
         );
         assert!(path.exists());
         assert!(!store.root.join("pool/libfoo-aaaa-bbbb.rmeta").exists());
+    }
+
+    #[test]
+    fn execute_permission_follows_read_permission_and_keeps_group_write() {
+        let (store, _fixture) = store("mode");
+        let path = store.root.join("tmp/blob");
+        fs::write(&path, b"x").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        add_execute_permission(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o775);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        add_execute_permission(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o750);
+    }
+
+    #[test]
+    fn executable_pool_entry_shares_the_blob_it_could_mark() {
+        let (store, _fixture) = store("link");
+        let hash = store.insert_bytes(b"#!/bin/sh\n").unwrap();
+        let path = store.materialize_pool(&hash, "tool-aaaa", true).unwrap();
+        let blob = fs::metadata(store.cache_path(&hash)).unwrap();
+        let entry = fs::metadata(&path).unwrap();
+        assert_eq!(entry.ino(), blob.ino());
+        assert_eq!(entry.mode() & 0o111, 0o111);
     }
 }
