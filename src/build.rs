@@ -596,7 +596,8 @@ pub struct Ctx {
     /// Clippy mode: member checked units run clippy-driver.
     clippy: bool,
     /// clippy-driver path, identity (version + conf hash), and
-    /// the workspace clippy.toml when present.
+    /// the clippy.toml when present: the workspace's, or the one
+    /// CLIPPY_CONF_DIR names.
     clippy_driver: String,
     clippy_id: String,
     clippy_args: Vec<String>,
@@ -6372,14 +6373,32 @@ fn build_inner(
             Command::new(&clippy_driver)
         };
         let version = capture(probe.arg("-V"), "clippy-driver -V")?;
+        // The workspace's clippy.toml, or the one a caller names with
+        // CLIPPY_CONF_DIR, as clippy itself reads it: a lane that lints
+        // one target more strictly than the rest. The key holds the
+        // file's contents, never its path, so the lint stays shareable.
+        let named_dir = std::env::var_os("CLIPPY_CONF_DIR").map(PathBuf::from);
+        let conf_dir = match &named_dir {
+            Some(dir) if dir.is_absolute() => dir.clone(),
+            Some(dir) => std::env::current_dir()
+                .context("resolving CLIPPY_CONF_DIR")?
+                .join(dir),
+            None => PathBuf::from(&meta.workspace_root),
+        };
         let mut conf_hash = String::new();
         for name in ["clippy.toml", ".clippy.toml"] {
-            let candidate = Path::new(&meta.workspace_root).join(name);
+            let candidate = conf_dir.join(name);
             if candidate.is_file() {
                 conf_hash = crate::store::sha256_file(&candidate)?;
                 clippy_conf = Some(candidate);
                 break;
             }
+        }
+        if named_dir.is_some() && clippy_conf.is_none() {
+            bail!(
+                "CLIPPY_CONF_DIR names {}, which holds no clippy.toml",
+                conf_dir.display()
+            );
         }
         clippy_id = format!("{}|{conf_hash}", version.trim());
     }
@@ -11320,7 +11339,14 @@ fn compile(
         // cfg(clippy) is a documented, code-visible condition — precisely
         // why clippy artifacts live in their own key namespace.
         cmd.arg("--cfg").arg("clippy");
-        cmd.env("CLIPPY_CONF_DIR", &ctx.workspace_root);
+        // The directory of the clippy.toml the key holds; with none, the
+        // workspace's, where clippy finds none either.
+        let conf_dir = ctx
+            .clippy_conf
+            .as_deref()
+            .and_then(Path::parent)
+            .map_or_else(|| PathBuf::from(&ctx.workspace_root), Path::to_path_buf);
+        cmd.env("CLIPPY_CONF_DIR", conf_dir);
     }
     if let Some(d) = &incr_dir {
         cmd.arg(format!("-Cincremental={}", d.display()));

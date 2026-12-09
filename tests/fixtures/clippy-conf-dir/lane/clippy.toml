@@ -1,0 +1,3 @@
+disallowed-methods = [
+  { path = "std::time::Instant::now", reason = "this lane has no clock" },
+]

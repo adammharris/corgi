@@ -1,0 +1,6 @@
+[workspace]
+members = ["app"]
+resolver = "2"
+
+[workspace.metadata]
+fixture = "clippy-conf-dir"

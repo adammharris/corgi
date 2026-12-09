@@ -2984,6 +2984,45 @@ fn clippy_keys_delimited_arguments_without_poisoning_plain_runs() {
 }
 
 #[test]
+fn clippy_reads_the_clippy_toml_clippy_conf_dir_names() {
+    let fixture = fixture_path("clippy-conf-dir");
+    // The workspace has no clippy.toml: the clock is allowed.
+    run_corgi(&fixture, "clippy", ["-p", "app", "--", "-D", "warnings"]);
+
+    // The lane's forbids it, and is not answered from the run above.
+    let denied = corgi_command()
+        .arg("clippy")
+        .arg("-C")
+        .arg(&fixture)
+        .args(["-p", "app", "--", "-D", "warnings"])
+        .env("CLIPPY_CONF_DIR", fixture.join("lane"))
+        .output()
+        .expect("failed to invoke corgi");
+    assert_failure(&denied, "corgi clippy with CLIPPY_CONF_DIR");
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert!(stderr.contains("this lane has no clock"), "{stderr}");
+
+    // Nor is the workspace's run answered from the lane's.
+    run_corgi(&fixture, "clippy", ["-p", "app", "--", "-D", "warnings"]);
+
+    // A directory with no clippy.toml is a mistake, not the default.
+    let missing = corgi_command()
+        .arg("clippy")
+        .arg("-C")
+        .arg(&fixture)
+        .args(["-p", "app"])
+        .env("CLIPPY_CONF_DIR", fixture.join("app"))
+        .output()
+        .expect("failed to invoke corgi");
+    assert_failure(&missing, "corgi clippy with an empty CLIPPY_CONF_DIR");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("holds no clippy.toml"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[test]
 fn clippy_all_targets_checks_examples_tests_and_custom_benchmarks() {
     let fixture = fixture_path("clippy-all-targets");
     run_corgi(
