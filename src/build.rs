@@ -6790,7 +6790,10 @@ fn build_inner(
                         written.push(dest);
                     }
                 }
-                if matches!(u.kind, Kind::Lib) && u.is_root && !u.host {
+                // A host unit is a build dependency only when there is a
+                // target to build for; without one every unit is the host's,
+                // the requested cdylib among them.
+                if matches!(u.kind, Kind::Lib) && u.is_root && (!u.host || ctx.target.is_none()) {
                     if let Some(r) = results[i].get() {
                         for o in &r.res.outputs {
                             if o.name.ends_with(".wasm")

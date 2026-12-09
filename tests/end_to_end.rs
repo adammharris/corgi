@@ -4486,6 +4486,47 @@ fn debug_objects_follow_each_non_root_executable_output_directory() {
     assert_success(&output, "run test harnesses from a custom directory");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cdylib_built_for_the_host_is_exported_and_again_from_the_store() {
+    let directory = TestDirectory::new("host-cdylib-export");
+    let workspace = directory.path.join("workspace");
+    let store = shared_store(&directory);
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join("src/lib.rs"),
+        "#[unsafe(no_mangle)]\npub extern \"C\" fn exported_value() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [lib]\ncrate-type = [\"staticlib\", \"cdylib\", \"lib\"]\n",
+            directory.package_name
+        ),
+    )
+    .unwrap();
+    let so = workspace.join("target/debug").join(format!(
+        "lib{}.so",
+        directory.package_name.replace('-', "_")
+    ));
+
+    let output = invoke_corgi_with_store(&workspace, "build", [], &store);
+    assert_success(&output, "corgi build of a host cdylib");
+    assert!(so.is_file(), "missing {}", so.display());
+
+    // Answered from the store, it is exported all the same.
+    fs::remove_dir_all(workspace.join("target")).unwrap();
+    let output = invoke_corgi_with_store(&workspace, "build", [], &store);
+    assert_success(&output, "corgi build of a stored host cdylib");
+    assert!(
+        so.is_file(),
+        "missing {} after a cached build",
+        so.display()
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn debug_objects_are_exported_for_dylibs_when_crate_type_order_changes() {
